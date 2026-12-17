@@ -1223,6 +1223,7 @@ function openQrisModal(paymentFieldId) {
 
 // ── Reopen QRIS modal menggunakan qris_data yang tersimpan (tanpa generate ulang) ──
 function reopenQrisModal(paymentFieldId) {
+  if (window.lengthsOk && !window.lengthsOk()) return;
   var state = paymentState[paymentFieldId];
   if (!state || !state.qrisData || !state.refNo || state.paid) return;
 
@@ -3196,6 +3197,24 @@ function renderForm(form) {
     return false;
   }
 
+  // Block QRIS until every long text meets its word/character limits
+  window.lengthsOk = function () {
+    const bad = [];
+    questions.forEach(q => {
+      if (q.type !== "long" && q.type !== "paragraph") return;
+      const block = card.querySelector(`#q-${q.id}`)?.closest(".q-block");
+      const errEl = block?.querySelector(".q-err");
+      if (!block || !errEl) return;
+      if (checkLength(q, block, errEl)) errEl.style.display = "none";
+      else bad.push({ q, block, msg: errEl.textContent });
+    });
+    if (!bad.length) return true;
+    alert((settings.language === "id" ? "Lengkapi dulu sebelum membayar:" : "Please fix these before paying:") + "\n\n" +
+      bad.map(b => `- ${b.q.title || b.q.label || "Long text"}: ${b.msg}`).join("\n"));
+    bad[0].block.scrollIntoView({ behavior: "smooth", block: "center" });
+    return false;
+  };
+
   // ── Validate a single page (for Next button) ────────────────
   function validatePage(pg) {
     let valid = true;
@@ -3507,6 +3526,8 @@ function renderForm(form) {
           if (firstErrBlock) firstErrBlock.scrollIntoView({ behavior: "smooth", block: "center" });
           return;
         }
+
+        if (!window.lengthsOk()) return;
 
         openQrisModal(q.id);
       });

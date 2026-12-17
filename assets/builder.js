@@ -735,6 +735,14 @@ function openEditModal(idx) {
     ));
   }
 
+  if (q.type === "long") {
+    [["minWords","Minimum words"],["maxWords","Maximum words"],["minChars","Minimum characters"],["maxChars","Maximum characters"]].forEach(([key, label]) => {
+      body.appendChild(makeField(label, "input",
+        { type:"number", id:"em-"+key, value: q[key] || "", min:"1", step:"1", placeholder:"No limit" }
+      ));
+    });
+  }
+
   if (q.type === "number") {
     const numFmtWrap = document.createElement("div");
     numFmtWrap.className = "field";
@@ -2373,6 +2381,15 @@ function saveEditToMemory() {
   q.title       = get("em-title")?.value || "";
   q.subtitle    = get("em-subtitle")?.innerHTML || "";
   q.placeholder = get("em-placeholder")?.value || "";
+  if (q.type === "long") {
+    ["minWords","maxWords","minChars","maxChars"].forEach(k => {
+      const n = parseInt(get("em-"+k)?.value, 10);
+      q[k] = n > 0 ? n : null;
+    });
+    // Max must not be lower than min
+    if (q.minWords && q.maxWords) q.maxWords = Math.max(q.minWords, q.maxWords);
+    if (q.minChars && q.maxChars) q.maxChars = Math.max(q.minChars, q.maxChars);
+  }
   if (q.type === "number") {
     q.numPrefix = get("em-num-prefix")?.value ?? "";
     q.numSuffix = get("em-num-suffix")?.value ?? "";

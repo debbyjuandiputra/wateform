@@ -1940,6 +1940,16 @@ function renderForm(form) {
       case "long":
       case "paragraph":
         inputHtml = `<textarea id="q-${q.id}" class="q-input" placeholder="${esc(q.placeholder||"")}" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-raised);color:var(--text);font-size:14px;outline:none;font-family:inherit;resize:vertical"></textarea>`;
+        {
+          const id = settings.language === "id";
+          const hint = [
+            q.minWords && `Min. ${q.minWords} ${id ? "kata" : "words"}`,
+            q.maxWords && `${id ? "Maks." : "Max."} ${q.maxWords} ${id ? "kata" : "words"}`,
+            q.minChars && `Min. ${q.minChars} ${id ? "karakter" : "characters"}`,
+            q.maxChars && `${id ? "Maks." : "Max."} ${q.maxChars} ${id ? "karakter" : "characters"}`
+          ].filter(Boolean).join(" · ");
+          if (hint) inputHtml += `<div style="font-size:12px;opacity:.7;margin-top:4px">${hint}</div>`;
+        }
         break;
       case "phone": {
         const prefix = q.phonePrefix || "+62";
@@ -3164,6 +3174,28 @@ function renderForm(form) {
     root.appendChild(branding);
   }
 
+  // ── Long text min/max words & characters ────────────────────
+  function checkLength(q, block, errEl) {
+    if (!errEl) return true;
+    if (errEl.dataset.original === undefined) errEl.dataset.original = errEl.innerHTML;
+    errEl.innerHTML = errEl.dataset.original;
+    if (q.type !== "long" && q.type !== "paragraph") return true;
+    const text = (block.querySelector(`#q-${q.id}`)?.value || "").trim();
+    if (!text) return true; // empty is handled by "Required"
+    const words = text.split(/\s+/).length;
+    const chars = Array.from(text).length;
+    const id = settings.language === "id";
+    let msg = "";
+    if (q.minWords && words < q.minWords) msg = id ? `Minimal ${q.minWords} kata (sekarang ${words})` : `At least ${q.minWords} words (now ${words})`;
+    else if (q.maxWords && words > q.maxWords) msg = id ? `Maksimal ${q.maxWords} kata (sekarang ${words})` : `At most ${q.maxWords} words (now ${words})`;
+    else if (q.minChars && chars < q.minChars) msg = id ? `Minimal ${q.minChars} karakter (sekarang ${chars})` : `At least ${q.minChars} characters (now ${chars})`;
+    else if (q.maxChars && chars > q.maxChars) msg = id ? `Maksimal ${q.maxChars} karakter (sekarang ${chars})` : `At most ${q.maxChars} characters (now ${chars})`;
+    if (!msg) return true;
+    errEl.textContent = msg;
+    errEl.style.display = "";
+    return false;
+  }
+
   // ── Validate a single page (for Next button) ────────────────
   function validatePage(pg) {
     let valid = true;
@@ -3209,6 +3241,7 @@ function renderForm(form) {
       } else {
         if (errEl) errEl.style.display = "none";
       }
+      if (block && !checkLength(q, block, errEl)) valid = false;
     });
     if (!valid) {
       // Scroll to first error on this page
@@ -3268,6 +3301,7 @@ function renderForm(form) {
           if (area) area.style.borderColor = "";
         }
       }
+      if (block && !checkLength(q, block, errEl)) valid = false;
     });
     return valid;
   }

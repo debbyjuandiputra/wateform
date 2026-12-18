@@ -867,8 +867,8 @@ function updateCalcFields() {
       });
     }
 
-    if (showBreakdown && subtotal > 0 && (cq.calcOps || []).length) {
-      html += "<div class=\"calc-divider\"></div>";
+    if (showBreakdown && (cq.calcOps || []).length) {
+      if (itemLines.length) html += "<div class=\"calc-divider\"></div>";
       var running = subtotal;
       (cq.calcOps || []).forEach(function(op) {
         var v = Number(op.value) || 0;
@@ -3790,6 +3790,7 @@ function renderForm(form) {
 
   card.appendChild(navDiv);
   root.appendChild(card);
+  updateCalcFields(); // show operations/total right away, not only after the first answer
 
   // ── Branding footer & navbar ───────────────────────────────────
   // removeWatermark defaults to true — hides the topbar (logo/name) and the

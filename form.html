@@ -2160,7 +2160,10 @@ function renderForm(form) {
         const defaultLat = q.mapLat || -6.2088;
         const defaultLng = q.mapLng || 106.8456;
         const zoom = q.mapZoom || 13;
-        const map = L.map(mapId + "-inner").setView([defaultLat, defaultLng], zoom);
+        const map = L.map(mapId + "-inner");
+        // Initial view: all of Indonesia, unless the form owner set a custom centre
+        if (q.mapLat && q.mapLng) map.setView([defaultLat, defaultLng], zoom);
+        else map.fitBounds([[-11.2, 94.5], [6.3, 141.5]]);
         L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
           attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
           maxZoom: 19,

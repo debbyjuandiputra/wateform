@@ -187,6 +187,12 @@ body { min-height: 100vh; display: flex; flex-direction: column; overflow-x: hid
 .map-vtx.first{background:#14a28a}
 .form-locked-notice { display:flex; align-items:center; gap:8px; background:var(--bg-mid); border:1px solid #16a34a44; border-radius:10px; padding:10px 14px; margin-bottom:4px; font-size:12.5px; color:#16a34a; font-weight:500; }
 .form-locked-notice svg { flex-shrink:0; }
+.form-locked-notice.pending { border-color:#d9770644; color:#b45309; flex-wrap:wrap; }
+.form-locked-notice .fln-text { flex:1 1 200px; min-width:0; }
+.btn-cancel-payment { background:transparent; border:1.5px solid #ef4444; color:#ef4444; border-radius:8px; padding:6px 12px; font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit; white-space:nowrap; }
+.btn-cancel-payment:hover { background:rgba(239,68,68,.08); }
+.btn-cancel-payment:disabled { opacity:.5; cursor:not-allowed; }
+.payment-cancel-row { text-align:center; margin-top:8px; }
 .payment-status-paid { font-size:13px; color:#16a34a; font-weight:600; text-align:center; margin-top:8px; display:flex; align-items:center; justify-content:center; gap:6px; }
 .qris-modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:9999; display:flex; align-items:center; justify-content:center; }
 .qris-modal { background:var(--bg); border-radius:16px; padding:24px; max-width:340px; width:90%; box-shadow:0 20px 60px rgba(0,0,0,.3); text-align:center; }
@@ -1138,6 +1144,7 @@ function resumeQrisPollingOnLoad() {
     if (q.type !== "payment") return;
     var state = paymentState[q.id];
     if (!state || state.paid || !state.refNo) return;
+    if (releaseStalePendingPayment(q.id)) { updatePaymentFields(); return; }
     // There is an unresolved transaction carried over from before the reload —
     // keep checking in the background exactly like the live-session poller
     // does, so a payment completed while the respondent was away still gets
@@ -1246,6 +1253,17 @@ function updatePaymentFields() {
       : ("Rp" + total.toLocaleString("en-US"));
     totalEl.textContent = fmtTotal;
 
+    // A QRIS that is still pending (or older than its validity window) is handled first:
+    // stale ones are released locally, live ones freeze the amount shown in the card.
+    releaseStalePendingPayment(pq.id);
+    var pendingNow = paymentState[pq.id] && paymentState[pq.id].refNo && !paymentState[pq.id].paid;
+    if (pendingNow && typeof paymentState[pq.id].amount === "number") {
+      // The order is locked, so always show the amount the QRIS was generated for.
+      totalEl.textContent = (src === "calculation" && calcQ2)
+        ? fmtCalc(paymentState[pq.id].amount, calcQ2)
+        : ("Rp" + paymentState[pq.id].amount.toLocaleString("en-US"));
+    }
+
     var paid = paymentState[pq.id] && paymentState[pq.id].paid;
     if (paid) {
       var paidAmount = paymentState[pq.id].amount;
@@ -1268,6 +1286,8 @@ function updatePaymentFields() {
       if (_showAgainDone) _showAgainDone.remove();
       var _reportDone = document.getElementById("card-report-" + pq.id);
       if (_reportDone) _reportDone.remove();
+      var _cancelDone = document.getElementById("card-cancel-" + pq.id);
+      if (_cancelDone) _cancelDone.remove();
       if (window._alreadyPaidBarTimer) { clearTimeout(window._alreadyPaidBarTimer); window._alreadyPaidBarTimer = null; }
     } else {
       var hasPendingRef = paymentState[pq.id] && paymentState[pq.id].refNo && !paymentState[pq.id].paid;
@@ -1309,6 +1329,20 @@ function updatePaymentFields() {
             showAgainEl.appendChild(showAgainBtn);
             hintEl.parentNode.insertBefore(showAgainEl, hintEl.nextSibling);
           }
+          // "Cancel payment / change order" — releases the form lock
+          if (!document.getElementById("card-cancel-" + pq.id)) {
+            var cancelRow = document.createElement("div");
+            cancelRow.id = "card-cancel-" + pq.id;
+            cancelRow.className = "payment-cancel-row";
+            var cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "btn-cancel-payment";
+            cancelBtn.setAttribute("data-cancel-payment", pq.id);
+            cancelBtn.textContent = "Cancel payment / change order";
+            cancelBtn.addEventListener("click", function() { cancelFormPayment(pq.id); });
+            cancelRow.appendChild(cancelBtn);
+            hintEl.parentNode.insertBefore(cancelRow, hintEl.nextSibling);
+          }
           if (showCardReport && !existingReport) {
             var reportEl = document.createElement("div");
             reportEl.id = cardReportId;
@@ -1342,6 +1376,8 @@ function updatePaymentFields() {
           if (existingReport) existingReport.remove();
           var _showAgainClean = document.getElementById("card-show-qris-" + pq.id);
           if (_showAgainClean) _showAgainClean.remove();
+          var _cancelClean = document.getElementById("card-cancel-" + pq.id);
+          if (_cancelClean) _cancelClean.remove();
           hintEl.className = "payment-status-hint";
           hintEl.textContent = total > 0
             ? "Submit button will activate after payment is confirmed"
@@ -1354,20 +1390,77 @@ function updatePaymentFields() {
   lockFormForPayment();
 }
 
-// ── Lock / unlock form fields setelah payment berhasil ─────────────────────
+// ── Pending-payment helpers ────────────────────────────────────────────────
+// A QRIS stays valid for 5 minutes (+30s grace on the server). If a pending state is
+// older than that, the server will already report it as expired, so we can release the
+// lock locally instead of leaving the form frozen (e.g. after a long time in a background tab).
+var QRIS_PENDING_MAX_MS = (300 + 30 + 30) * 1000;
+function releaseStalePendingPayment(pid) {
+  var st = paymentState[pid];
+  if (!st || st.paid || !st.refNo) return false;
+  if (st.createdAt && (Date.now() - st.createdAt) > QRIS_PENDING_MAX_MS) {
+    // Final server check happens in the poller; here we only stop blocking the respondent.
+    stopFormPaymentTimers(pid);
+    st.refNo = null; st.bgPollSince = null; delete st.qrisData; delete st.createdAt;
+    saveDraftToLocalStorage();
+    return true;
+  }
+  return false;
+}
+function stopFormPaymentTimers(pid) {
+  [window._qrisTimer, window._qrisCountdown, window._qrisConfirmCdInterval, window._qrisBgUiInterval]
+    .forEach(function (t) { if (t) clearInterval(t); });
+  window._qrisTimer = window._qrisCountdown = window._qrisConfirmCdInterval = window._qrisBgUiInterval = null;
+  window._qrisPollNow = null;
+  var rk = "_qrisResumeTimer_" + pid;
+  if (window[rk]) { clearInterval(window[rk]); window[rk] = null; }
+}
+function getPendingPaymentQuestion() {
+  if (typeof questions === "undefined") return null;
+  return questions.find(function (q) {
+    var st = paymentState[q.id];
+    return q.type === "payment" && st && st.refNo && !st.paid;
+  }) || null;
+}
+
+// ── Lock / unlock form fields while a QRIS is pending OR after it is paid ────
+// pending → locked so the order always matches the amount on the QRIS (user can unlock via cancel)
+// paid    → locked permanently
 function lockFormForPayment() {
   if (typeof questions === "undefined") return;
   var anyPaid = questions.some(function(q) {
     return q.type === "payment" && paymentState[q.id] && paymentState[q.id].paid;
   });
+  var pendingQ = anyPaid ? null : getPendingPaymentQuestion();
+  var anyPending = !!pendingQ;
+  var locked = anyPaid || anyPending;
+  var mode = anyPaid ? "paid" : (anyPending ? "pending" : "none");
 
-  // Tampilkan/sembunyikan notice banner
+  // Notice banner (re-created when the mode changes)
   var existingNotice = document.getElementById("form-locked-notice");
-  if (anyPaid && !existingNotice) {
+  if (existingNotice && existingNotice.getAttribute("data-mode") !== mode) {
+    existingNotice.remove();
+    existingNotice = null;
+  }
+  if (locked && !existingNotice) {
     var notice = document.createElement("div");
     notice.id = "form-locked-notice";
-    notice.className = "form-locked-notice";
-    notice.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> Your data cannot be changed after a successful payment.';
+    notice.setAttribute("data-mode", mode);
+    var lockSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+    if (anyPaid) {
+      notice.className = "form-locked-notice";
+      notice.innerHTML = lockSvg + ' Your data cannot be changed after a successful payment.';
+    } else {
+      notice.className = "form-locked-notice pending";
+      notice.innerHTML = lockSvg + '<span class="fln-text">Payment in progress. Your order is locked so it matches the QRIS amount.</span>';
+      var bannerBtn = document.createElement("button");
+      bannerBtn.type = "button";
+      bannerBtn.className = "btn-cancel-payment";
+      bannerBtn.setAttribute("data-cancel-payment", pendingQ.id);
+      bannerBtn.textContent = "Cancel payment / change order";
+      bannerBtn.addEventListener("click", function() { cancelFormPayment(pendingQ.id); });
+      notice.appendChild(bannerBtn);
+    }
     var formCard = document.querySelector(".form-card");
     if (formCard) {
       var header = formCard.querySelector(".form-header");
@@ -1377,25 +1470,91 @@ function lockFormForPayment() {
         formCard.insertBefore(notice, formCard.firstChild);
       }
     }
-  } else if (!anyPaid && existingNotice) {
+  } else if (!locked && existingNotice) {
     existingNotice.remove();
   }
 
-  // Lock/unlock setiap q-block kecuali payment field itu sendiri
+  // Lock/unlock every q-block except the payment field itself.
+  // `inert` also blocks keyboard focus (pointer-events alone does not).
   var allBlocks = document.querySelectorAll(".q-block[data-qid]");
   allBlocks.forEach(function(block) {
     var qtype = block.dataset.qtype;
-    // Payment block tidak dikunci (masih perlu ditampilkan info)
+    // Payment block stays interactive (QRIS status + cancel button)
     if (qtype === "payment") return;
-    if (anyPaid) {
+    if (locked) {
       block.classList.add("form-field-locked");
+      block.setAttribute("inert", "");
+      block.setAttribute("aria-disabled", "true");
     } else {
       block.classList.remove("form-field-locked");
+      block.removeAttribute("inert");
+      block.removeAttribute("aria-disabled");
     }
   });
   if (window.__wfMaps) {
-    Object.keys(window.__wfMaps).forEach(function(k) { window.__wfMaps[k].setLocked(anyPaid); });
+    Object.keys(window.__wfMaps).forEach(function(k) { window.__wfMaps[k].setLocked(locked); });
   }
+}
+
+// ── Cancel a pending QRIS and unlock the form ("Cancel payment / change order") ──
+var _formCancelInFlight = {};
+async function cancelFormPayment(pid) {
+  var st = paymentState[pid];
+  if (!st || !st.refNo || st.paid || _formCancelInFlight[pid]) return;
+  var ok = window.confirm(
+    "Cancel this payment and unlock your order?\n\n" +
+    "The current QRIS will no longer be valid. If you have already paid, do NOT cancel — wait for the payment to be confirmed."
+  );
+  if (!ok) return;
+
+  _formCancelInFlight[pid] = true;
+  var btns = document.querySelectorAll('[data-cancel-payment="' + pid + '"], #qris-cancel-' + pid + ', #qris-reopen-cancel-' + pid);
+  btns.forEach(function (b) { b.disabled = true; if (b.tagName === "BUTTON") b.textContent = "Cancelling..."; });
+
+  var refNo = st.refNo;
+  var data = null;
+  try {
+    var sessionData = await sb.auth.getSession();
+    var token = sessionData && sessionData.data && sessionData.data.session ? sessionData.data.session.access_token : null;
+    var res = await fetch(SUPABASE_URL + "/functions/v1/cancel-form-payment-qris", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + (token || SUPABASE_ANON_KEY),
+        "apikey": SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify({ ref_no: refNo }),
+    });
+    data = await res.json();
+  } catch (_) { data = null; }
+  _formCancelInFlight[pid] = false;
+
+  var modalEl = document.getElementById("qris-modal-" + pid);
+
+  if (data && data.status === "success") {
+    // The money arrived before the cancel went through — treat it as paid.
+    stopFormPaymentTimers(pid);
+    paymentState[pid] = { paid: true, refNo: refNo, amount: data.amount || st.amount };
+    saveDraftToLocalStorage();
+    if (modalEl) modalEl.remove();
+    updatePaymentFields();
+    showToast("Your payment was already received, so it can't be cancelled.", "success");
+    return;
+  }
+
+  if (data && (data.status === "cancelled" || data.status === "expired")) {
+    stopFormPaymentTimers(pid);
+    paymentState[pid] = {};
+    saveDraftToLocalStorage();
+    if (modalEl) modalEl.remove();
+    updatePaymentFields();
+    showToast("Payment cancelled. You can now change your order.", "success");
+    return;
+  }
+
+  // Network / server problem: stay locked, let the user retry
+  btns.forEach(function (b) { b.disabled = false; if (b.tagName === "BUTTON") b.textContent = "Cancel payment / change order"; });
+  showToast("Could not cancel the payment. Please try again.", "error");
 }
 
 // ── QRIS Rate Limiter (15s cooldown, persists across refresh via localStorage) ──
@@ -1444,6 +1603,7 @@ function openQrisModal(paymentFieldId) {
     '<div style="font-size:11.5px;color:var(--text-muted);text-align:center;margin-top:4px">Available in <span id="qris-confirm-cd-' + paymentFieldId + '">20</span>s</div>' +
 
     '<button class="qris-close-btn" id="qris-close-' + paymentFieldId + '">Close</button>' +
+    '<div><button type="button" class="btn-cancel-payment" id="qris-cancel-' + paymentFieldId + '" style="margin-top:10px;display:none">Cancel payment / change order</button></div>' +
   '</div>';
   document.body.appendChild(modal);
 
@@ -1453,6 +1613,9 @@ function openQrisModal(paymentFieldId) {
   var _reportDiv  = document.getElementById("qris-report-" + paymentFieldId);
   var _failCount  = 0;
 
+  document.getElementById("qris-cancel-" + paymentFieldId).addEventListener("click", function() {
+    cancelFormPayment(paymentFieldId);
+  });
   document.getElementById("qris-close-" + paymentFieldId).addEventListener("click", function() {
     closeQrisModal(paymentFieldId);
   });
@@ -1518,8 +1681,13 @@ function reopenQrisModal(paymentFieldId) {
     '<button class="qris-confirm-btn" id="qris-reopen-confirm-' + paymentFieldId + '" style="width:100%;margin-top:8px;padding:10px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;background:var(--teal,#2bbda4);color:#fff">Confirm Payment</button>' +
 
     '<button class="qris-close-btn" id="qris-reopen-close-' + paymentFieldId + '">Close</button>' +
+    '<div><button type="button" class="btn-cancel-payment" id="qris-reopen-cancel-' + paymentFieldId + '" style="margin-top:10px">Cancel payment / change order</button></div>' +
   '</div>';
   document.body.appendChild(modal);
+
+  document.getElementById("qris-reopen-cancel-" + paymentFieldId).addEventListener("click", function() {
+    cancelFormPayment(paymentFieldId);
+  });
 
   // Close button — langsung tutup karena ini reopen, polling tetap berjalan di background
   document.getElementById("qris-reopen-close-" + paymentFieldId).addEventListener("click", function() {
@@ -1644,7 +1812,7 @@ async function generateFormPaymentQris(paymentFieldId, amount, fmtTotal, reportD
         clearInterval(window._qrisCountdown);
         if (countEl) countEl.textContent = "QRIS has expired.";
         if (checkEl) checkEl.textContent = "Time is up. Close and try again.";
-        if (window._qrisTimer) clearInterval(window._qrisTimer);
+        // Keep polling: the server confirms the expiry, which also releases the form lock.
       }
     }, 1000);
     var refNo = data.ref_no;
@@ -1659,7 +1827,11 @@ async function generateFormPaymentQris(paymentFieldId, amount, fmtTotal, reportD
     paymentState[paymentFieldId].isStatic = data.is_static || false;
     paymentState[paymentFieldId].qrisData = data.qris_data;
     paymentState[paymentFieldId].fmtTotal = fmtTotal;
+    paymentState[paymentFieldId].createdAt = Date.now();
     delete paymentState[paymentFieldId].bgPollSince; // reset if re-opening
+    var _cancelInModal = document.getElementById("qris-cancel-" + paymentFieldId);
+    if (_cancelInModal) _cancelInModal.style.display = "";
+    updatePaymentFields(); // lock the form right away so the order can't drift from the QRIS amount
     saveDraftToLocalStorage(); // persist right away — the respondent may leave for their payment app any moment now
 
     if (window._qrisTimer) clearInterval(window._qrisTimer);

@@ -109,6 +109,9 @@
     _userEmail = session.user.email ?? "";
     _userId    = session.user.id;
 
+    // Auto-cancel pending payments older than 24 hours (best effort, server-side RPC)
+    try { await _sb.rpc("cancel_my_stale_subscription_payments"); } catch (_) {}
+
     const { data: subRow } = await _sb
       .from("subscriptions")
       .select("plan, status, expires_at")
@@ -273,6 +276,7 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="flex-shrink:0;color:#d97706"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
       <span id="sub-pending-text">Payment pending...</span>
       <button id="sub-pending-show-qris" style="margin-left:auto;flex-shrink:0;background:none;border:1px solid rgba(180,120,0,.4);border-radius:6px;padding:4px 10px;font-size:12px;color:#92680a;cursor:pointer;font-weight:600">Show QRIS</button>
+      <button id="sub-pending-cancel" style="flex-shrink:0;background:none;border:1px solid rgba(239,68,68,.5);border-radius:6px;padding:4px 10px;font-size:12px;color:#ef4444;cursor:pointer;font-weight:600">Cancel payment</button>
     `;
     const wrap = document.querySelector(".sub-wrap");
     if (wrap) wrap.insertBefore(banner, wrap.firstChild);
@@ -385,6 +389,8 @@
             </div>
 
             <div id="qris-status-msg" style="font-size:13px;color:var(--text-soft);text-align:center;min-height:18px"></div>
+
+            <button id="qris-btn-cancel-payment" type="button" class="btn btn-ghost btn-sm" style="color:#ef4444;border-color:rgba(239,68,68,.4)">Cancel payment</button>
           </div>
 
           <!-- Step 3: success -->
@@ -429,6 +435,7 @@
   // supaya kode QRIS, hitung mundur, dan pengecekan status bisa dilanjutkan.
   // Dihapus saat pembayaran sukses, kedaluwarsa, atau dibatalkan/diganti.
   const PENDING_LS_KEY = "wf-sub-pending";
+  const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000; // auto-cancel after 24h
   let _userId = null;
 
   function savePending(extra) {
@@ -597,6 +604,60 @@
   document.getElementById("qris-modal")?.addEventListener("click", e => { if (e.target.id === "qris-modal") handleClose(); });
   document.getElementById("qris-btn-cancel")?.addEventListener("click", handleClose);
 
+  // ── Cancel a pending payment (button in modal + banner) ───────────────────
+  // Asks the server to cancel the QRIS. If the transfer already arrived, the server
+  // activates the plan instead and we show the success screen.
+  let _cancelling = false;
+  async function cancelPendingPayment() {
+    if (!_refNo || _cancelling || _paidHandled) return;
+    const ok = window.confirm(
+      "Cancel this payment?\n\nThe current QRIS will no longer be valid. If you have already paid, do NOT cancel — wait for the payment to be confirmed."
+    );
+    if (!ok) return;
+
+    _cancelling = true;
+    const btns = [document.getElementById("qris-btn-cancel-payment"), document.getElementById("sub-pending-cancel")].filter(Boolean);
+    const labels = btns.map(b => b.textContent);
+    btns.forEach(b => { b.disabled = true; b.textContent = "Cancelling…"; });
+    const restore = () => btns.forEach((b, i) => { b.disabled = false; b.textContent = labels[i]; });
+
+    let session;
+    try { session = (await _sb.auth.getSession()).data?.session; } catch (_) {}
+    if (!session) { _cancelling = false; restore(); showToast("Session expired. Please log in again.", "error"); return; }
+
+    try {
+      const res  = await fetch(`${EDGE_BASE}/cancel-subscription-qris`, {
+        method:  "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${session.access_token}` },
+        body:    JSON.stringify({ ref_no: _refNo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      _cancelling = false;
+
+      if (data.status === "success") {
+        stopBgPoll(); hidePendingBanner(); openModal("qris-modal");
+        onPaymentSuccess(data);
+        return;
+      }
+      if (data.status === "cancelled" || data.status === "expired") {
+        stopBgPoll(); hidePendingBanner();
+        closeModal("qris-modal");
+        resetModal();
+        restore();
+        showToast("Payment cancelled. You can start a new one anytime.", "success");
+        return;
+      }
+      restore();
+      showToast(data?.error || "Could not cancel the payment. Please try again.", "error");
+    } catch (_) {
+      _cancelling = false;
+      restore();
+      showToast("Network error. Please check your connection.", "error");
+    }
+  }
+  document.getElementById("qris-btn-cancel-payment")?.addEventListener("click", cancelPendingPayment);
+  document.getElementById("sub-pending-cancel")?.addEventListener("click", cancelPendingPayment);
+
   // ── Show QRIS Again (footer button — fallback jika banner tidak ada) ──────
   document.getElementById("qris-btn-show-again")?.addEventListener("click", () => {
     if (!_qrisData || !_refNo) return;
@@ -661,7 +722,7 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
 
     const genBtn = document.getElementById("qris-btn-generate");
     genBtn.disabled   = true;
-    genBtn.textContent = "Membuat kode…";
+    genBtn.textContent = "Generating code…";
 
     const { data: { session } } = await _sb.auth.getSession();
     if (!session) { showToast("Session expired. Please log in again.", "error"); genBtn.disabled = false; genBtn.textContent = "Pay now"; return; }
@@ -947,6 +1008,18 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
     if (!session) return;
     _userId = session.user.id;
     if (saved.userId !== _userId || !PLANS[saved.plan]) { clearPending(); return; }
+    // Older than 24 hours → auto-cancel: tell the server (best effort) and forget it locally
+    if (saved.createdAt && (Date.now() - saved.createdAt) > PENDING_MAX_AGE_MS) {
+      try {
+        await fetch(`${EDGE_BASE}/cancel-subscription-qris`, {
+          method:  "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${session.access_token}` },
+          body:    JSON.stringify({ ref_no: saved.refNo }),
+        });
+      } catch (_) {}
+      clearPending();
+      return;
+    }
 
     _activePlan = saved.plan;
     _refNo      = saved.refNo;

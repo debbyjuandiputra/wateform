@@ -3944,6 +3944,23 @@ function renderForm(form) {
         answers.__qty__ = quantityMap;
       }
 
+      // Record the amount actually paid per payment field (shown in the Responses table)
+      const _payInfo = {};
+      questions.forEach(pq => {
+        if (pq.type !== "payment") return;
+        const st = paymentState[pq.id];
+        if (!st || !st.paid) return;
+        const amt = Number(st.amount);
+        if (!Number.isFinite(amt)) return;
+        const totalEl = document.getElementById("payment-total-" + pq.id);
+        _payInfo[pq.id] = {
+          amount: amt,
+          label: (totalEl && totalEl.textContent.trim()) || ("Rp" + amt.toLocaleString("en-US")),
+          ref: st.refNo || null,
+        };
+      });
+      if (Object.keys(_payInfo).length > 0) answers.__payment__ = _payInfo;
+
       const { error: respErr } = await sb.from("responses").insert({
         id:      responseId,
         form_id: form.id,

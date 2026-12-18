@@ -1878,17 +1878,17 @@ function showScheduled(state, openTime, closeTime, closedMessage) {
           <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
         </svg>
         <h2>Form not open yet</h2>
-        <p style="margin-bottom:20px">Form akan dibuka pada<br><strong>${fmt(openTime)}</strong></p>
+        <p style="margin-bottom:20px">This form opens on<br><strong>${fmt(openTime)}</strong></p>
         <div id="countdown-wrap" style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-bottom:16px">
-          <div class="cd-unit"><div class="cd-val" id="cd-d">--</div><div class="cd-lbl">Hari</div></div>
+          <div class="cd-unit"><div class="cd-val" id="cd-d">--</div><div class="cd-lbl">Days</div></div>
           <div class="cd-sep">:</div>
-          <div class="cd-unit"><div class="cd-val" id="cd-h">--</div><div class="cd-lbl">Jam</div></div>
+          <div class="cd-unit"><div class="cd-val" id="cd-h">--</div><div class="cd-lbl">Hours</div></div>
           <div class="cd-sep">:</div>
-          <div class="cd-unit"><div class="cd-val" id="cd-m">--</div><div class="cd-lbl">Menit</div></div>
+          <div class="cd-unit"><div class="cd-val" id="cd-m">--</div><div class="cd-lbl">Minutes</div></div>
           <div class="cd-sep">:</div>
-          <div class="cd-unit"><div class="cd-val" id="cd-s">--</div><div class="cd-lbl">Detik</div></div>
+          <div class="cd-unit"><div class="cd-val" id="cd-s">--</div><div class="cd-lbl">Seconds</div></div>
         </div>
-        ${closeTime ? `<p style="font-size:13px;color:var(--text-muted)">Dan akan ditutup pada <strong>${fmt(closeTime)}</strong></p>` : ""}
+        ${closeTime ? `<p style="font-size:13px;color:var(--text-muted)">And closes on <strong>${fmt(closeTime)}</strong></p>` : ""}
       </div>`;
 
     // Start live countdown
@@ -1918,9 +1918,9 @@ function showScheduled(state, openTime, closeTime, closedMessage) {
         <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="color:var(--text-muted);margin-bottom:20px">
           <circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/>
         </svg>
-        <h2 style="color:var(--text-muted)">Form ditutup</h2>
+        <h2 style="color:var(--text-muted)">Form closed</h2>
         <p>${esc(msg)}</p>
-        ${closeTime ? `<p style="margin-top:10px;font-size:12px;color:var(--text-muted)">Ditutup pada ${fmt(closeTime)}</p>` : ""}
+        ${closeTime ? `<p style="margin-top:10px;font-size:12px;color:var(--text-muted)">Closed on ${fmt(closeTime)}</p>` : ""}
       </div>`;
   }
 }

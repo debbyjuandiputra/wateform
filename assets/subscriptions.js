@@ -107,6 +107,7 @@
     if (!session) return;
 
     _userEmail = session.user.email ?? "";
+    _userId    = session.user.id;
 
     const { data: subRow } = await _sb
       .from("subscriptions")
@@ -422,6 +423,29 @@
     document.body.appendChild(backdrop);
   })();
 
+  // ── Pending payment persistence ───────────────────────────────────────────
+  // Responden/pemilik sering pindah ke aplikasi pembayaran, lalu browser me-refresh
+  // halaman saat kembali. State QRIS yang sedang berjalan disimpan di localStorage
+  // supaya kode QRIS, hitung mundur, dan pengecekan status bisa dilanjutkan.
+  // Dihapus saat pembayaran sukses, kedaluwarsa, atau dibatalkan/diganti.
+  const PENDING_LS_KEY = "wf-sub-pending";
+  let _userId = null;
+
+  function savePending(extra) {
+    if (!_refNo || !_qrisData || !_userId) return;
+    try {
+      const prev = JSON.parse(localStorage.getItem(PENDING_LS_KEY) || "null");
+      const base = prev && prev.refNo === _refNo ? prev : {};
+      localStorage.setItem(PENDING_LS_KEY, JSON.stringify(Object.assign(base, {
+        userId: _userId, plan: _activePlan, refNo: _refNo, qrisData: _qrisData,
+      }, extra || {})));
+    } catch (_) {}
+  }
+  function clearPending() { try { localStorage.removeItem(PENDING_LS_KEY); } catch (_) {} }
+  function loadPending() {
+    try { return JSON.parse(localStorage.getItem(PENDING_LS_KEY) || "null"); } catch (_) { return null; }
+  }
+
   // ── Modal state ───────────────────────────────────────────────────────────
   let _activePlan       = null;
   let _refNo            = null;
@@ -432,6 +456,8 @@
   let _failCount        = 0;
 
   function resetModal() {
+    clearPending();
+    stopAutoPoll();
     clearInterval(_countdownTimer);
     clearInterval(_confirmTimer);
     clearTimeout(_closeTimer);
@@ -659,6 +685,14 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
 
       _refNo    = data.ref_no;
       _qrisData = data.qris_data;   // simpan untuk Show QRIS again
+      savePending({
+        planLabel:  data.plan_label,
+        amount:     data.amount,
+        uniqueCode: data.unique_code,
+        isStatic:   !!data.is_static,
+        createdAt:  Date.now(),
+        expiresAt:  Date.now() + (data.expires_in || 300) * 1000,
+      });
 
       hide("qris-step-confirm");
       show("qris-step-pay");
@@ -675,6 +709,7 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
 
       startCountdown(data.expires_in || 300);
       startConfirmCountdown();
+      startAutoPoll();
 
     } catch (_) {
       showToast("Network error. Please check your connection.", "error");
@@ -722,8 +757,8 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
   // ── 15-second confirm button countdown ───────────────────────────────────
   let _isChecking = false; // flag: sedang proses check, countdown tidak boleh re-enable
 
-  function startConfirmCountdown() {
-    let elapsed     = 0;
+  function startConfirmCountdown(initial = 0) {
+    let elapsed     = initial;
     const hintEl    = document.getElementById("qris-confirm-hint");
     const countEl   = document.getElementById("qris-confirm-countdown");
     const confirmBtn = document.getElementById("qris-btn-confirm");
@@ -747,8 +782,8 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
         clearInterval(_confirmTimer);
       }
     }
-    _confirmTimer = setInterval(tick, 1000);
-
+    if (initial > 0) tick();            // terapkan state untuk waktu yang sudah berlalu
+    if (elapsed < 50) _confirmTimer = setInterval(tick, 1000);
   }
 
   // ── Confirm payment button ────────────────────────────────────────────────
@@ -819,7 +854,12 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
   });
 
   // ── Payment success ───────────────────────────────────────────────────────
+  let _paidHandled = false;
   function onPaymentSuccess(data) {
+    if (_paidHandled) return;
+    _paidHandled = true;
+    clearPending();
+    stopAutoPoll();
     clearInterval(_countdownTimer);
     clearInterval(_confirmTimer);
     stopBgPoll();
@@ -859,6 +899,81 @@ showToast(`Please wait ${remainingSub} seconds before creating a new QRIS.`, "er
     );
     window.location.href = "mailto:wateform@gmail.com?subject=" + subject + "&body=" + body;
   });
+
+  // ── Auto-check & restore setelah refresh ──────────────────────────────────
+  let _autoPollTimer = null;
+  function stopAutoPoll() { clearInterval(_autoPollTimer); _autoPollTimer = null; }
+  function startAutoPoll() {
+    stopAutoPoll();
+    _autoPollTimer = setInterval(checkPendingPayment, 5000);
+  }
+
+  async function checkPendingPayment() {
+    if (!_refNo || _isChecking || _paidHandled) return;
+    let session;
+    try { session = (await _sb.auth.getSession()).data?.session; } catch (_) { return; }
+    if (!session) return;
+    const refNo = _refNo;
+    try {
+      const res  = await fetch(`${EDGE_BASE}/check-subscription-qris`, {
+        method:  "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${session.access_token}` },
+        body:    JSON.stringify({ ref_no: refNo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (refNo !== _refNo) return;   // transaksi sudah berganti
+      if (data.status === "success") {
+        stopBgPoll(); hidePendingBanner(); openModal("qris-modal");
+        onPaymentSuccess(data);
+      } else if (data.status === "expired" || res.status === 404 || res.status === 403) {
+        stopBgPoll(); hidePendingBanner(); closeModal("qris-modal");
+        resetModal();
+        showToast("Your QRIS has expired. Please create a new one.", "error");
+      }
+    } catch (_) { /* jaringan belum siap — coba lagi */ }
+  }
+
+  // Kembali dari aplikasi pembayaran (tanpa refresh) → cek langsung
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && _refNo) checkPendingPayment();
+  });
+
+  // Pulihkan pembayaran yang tertunda setelah halaman ter-refresh
+  (async () => {
+    const saved = loadPending();
+    if (!saved || !saved.refNo || !saved.qrisData) return;
+    let session;
+    try { session = (await _sb.auth.getSession()).data?.session; } catch (_) { return; }
+    if (!session) return;
+    _userId = session.user.id;
+    if (saved.userId !== _userId || !PLANS[saved.plan]) { clearPending(); return; }
+
+    _activePlan = saved.plan;
+    _refNo      = saved.refNo;
+    _qrisData   = saved.qrisData;
+
+    const info = PLANS[saved.plan];
+    document.getElementById("qris-modal-title").textContent = `Subscribe to ${info.label}`;
+    document.getElementById("qris-plan-name").textContent   = info.label;
+    document.getElementById("qris-plan-price").textContent  = fmtIdr(info.price) + " / mo";
+    document.getElementById("qris-pay-plan").textContent    = saved.planLabel || info.label;
+    document.getElementById("qris-pay-amount").textContent  = fmtIdr(saved.amount ?? info.price);
+    document.getElementById("qris-pay-unique").textContent  = saved.uniqueCode != null ? `IDR ${saved.uniqueCode}` : "";
+    const staticWarn = document.getElementById("qris-static-warn");
+    if (staticWarn) staticWarn.style.display = saved.isStatic ? "block" : "none";
+    renderQrisImage(saved.qrisData);
+
+    hide("qris-step-confirm");
+    show("qris-step-pay");
+    hide("qris-modal-footer");
+
+    const remaining = Math.max(0, Math.round(((saved.expiresAt || 0) - Date.now()) / 1000));
+    startCountdown(remaining);
+    startConfirmCountdown(Math.floor((Date.now() - (saved.createdAt || Date.now())) / 1000));
+    openModal("qris-modal");
+    startAutoPoll();
+    checkPendingPayment();
+  })();
 
   // ── Skip link ─────────────────────────────────────────────────────────────
   document.getElementById("skip-link")?.addEventListener("click", () => {

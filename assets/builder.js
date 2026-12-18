@@ -1136,7 +1136,7 @@ function openEditModal(idx) {
       { type:"url", id:"em-url-href", value: q.urlHref || "", placeholder:"https://…", maxlength:"500" }
     ));
     body.appendChild(makeField("Teks link (optional)", "input",
-      { type:"text", id:"em-url-label", value: q.urlLabel || "", placeholder:"Kosongkan untuk tampilkan URL-nya", maxlength:"200" }
+      { type:"text", id:"em-url-label", value: q.urlLabel || "", placeholder:"Leave empty to show the URL itself", maxlength:"200" }
     ));
   }
 

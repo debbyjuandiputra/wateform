@@ -1606,6 +1606,9 @@ function openEditModal(idx) {
   if (q.type === "map") {
     body.appendChild(makeToggleField("Allow GPS / current location", "em-map-allow-gps", q.mapAllowGps !== false));
     body.appendChild(makeToggleField("Show address text field", "em-map-show-address", q.mapShowAddress !== false));
+    body.appendChild(makeToggleField("Allow Point (pin)", "em-map-shape-point", !Array.isArray(q.mapShapes) || q.mapShapes.includes("point")));
+    body.appendChild(makeToggleField("Allow Line (polyline)", "em-map-shape-polyline", Array.isArray(q.mapShapes) && q.mapShapes.includes("polyline")));
+    body.appendChild(makeToggleField("Allow Area (polygon)", "em-map-shape-polygon", Array.isArray(q.mapShapes) && q.mapShapes.includes("polygon")));
     const zWrap = document.createElement("div"); zWrap.className = "field";
     const zLbl = document.createElement("label"); zLbl.textContent = "Default zoom level (1–20)";
     zWrap.appendChild(zLbl);
@@ -1616,7 +1619,7 @@ function openEditModal(idx) {
     body.appendChild(zWrap);
     const hint = document.createElement("div");
     hint.style.cssText = "font-size:12px;color:var(--text-muted);padding:8px 12px;background:var(--bg-mid);border-radius:var(--radius);border:1px solid var(--border)";
-    hint.innerHTML = "📍 Respondents can drag a pin on the map, use GPS to auto-fill their location, and type an address. Coordinates + address are saved.";
+    hint.innerHTML = "📍 Respondents can drop a pin, draw a line, or outline an area (depending on the shapes you allow above), search a place, or use GPS. Coordinates (and length / area for lines and areas) + address are saved.";
     body.appendChild(hint);
   }
 
@@ -2472,6 +2475,12 @@ function saveEditToMemory() {
   if (q.type === "map") {
     q.mapAllowGps   = get("em-map-allow-gps")?.checked !== false;
     q.mapShowAddress = get("em-map-show-address")?.checked !== false;
+    q.mapShapes = [
+      get("em-map-shape-point")?.checked ? "point" : null,
+      get("em-map-shape-polyline")?.checked ? "polyline" : null,
+      get("em-map-shape-polygon")?.checked ? "polygon" : null,
+    ].filter(Boolean);
+    if (!q.mapShapes.length) q.mapShapes = ["point"];
     q.mapZoom       = Number(get("em-map-zoom")?.value) || 13;
   }
   // divider

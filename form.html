@@ -180,6 +180,11 @@ body { min-height: 100vh; display: flex; flex-direction: column; overflow-x: hid
 .map-suggest li .ms-name{font-size:13px;font-weight:600;line-height:1.3}
 .map-suggest li .ms-sub{font-size:11px;color:var(--text-muted);line-height:1.3;margin-top:1px}
 .map-suggest li.active,.map-suggest li:hover{background:rgba(43,189,164,.14)}
+.map-tbtn{padding:6px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-raised);color:var(--text);font-size:12px;font-weight:600;font-family:inherit;cursor:pointer}
+.map-tbtn.active{background:var(--teal);border-color:var(--teal);color:#fff}
+.map-tbtn:disabled{opacity:.5;cursor:not-allowed}
+.map-vtx{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid #14a28a;box-sizing:border-box;cursor:grab}
+.map-vtx.first{background:#14a28a}
 .form-locked-notice { display:flex; align-items:center; gap:8px; background:var(--bg-mid); border:1px solid #16a34a44; border-radius:10px; padding:10px 14px; margin-bottom:4px; font-size:12.5px; color:#16a34a; font-weight:500; }
 .form-locked-notice svg { flex-shrink:0; }
 .payment-status-paid { font-size:13px; color:#16a34a; font-weight:600; text-align:center; margin-top:8px; display:flex; align-items:center; justify-content:center; gap:6px; }
@@ -1035,7 +1040,7 @@ function collectRawFieldState() {
         }
         case "map": {
           var ans = window.answers ? window.answers[q.id] : null;
-          if (ans && typeof ans === "object") out[q.id] = { lat: ans.lat, lng: ans.lng, address: ans.address };
+          if (ans && typeof ans === "object") out[q.id] = { lat: ans.lat, lng: ans.lng, address: ans.address, shape: ans.shape, points: ans.points };
           break;
         }
         case "file_upload": {
@@ -1803,6 +1808,14 @@ function buildLink(settings, questions, answers, targetOverride, formTitle, quan
     const ans = answers[q.id];
     if (ans === undefined || ans === null || ans === "") return;
 
+    // Map line / area: summary + vertex list
+    if (q.type === "map" && ans && typeof ans === "object" && (ans.shape === "polyline" || ans.shape === "polygon") && Array.isArray(ans.points)) {
+      const kind = ans.shape === "polygon" ? "Area" : "Line";
+      const meas = ans.shape === "polygon" ? (ans.area_m2 + " m²") : (ans.length_m + " m");
+      const pts = ans.points.slice(0, 30).map(p => p[0] + "," + p[1]).join("; ") + (ans.points.length > 30 ? "; …" : "");
+      line(`${q.title}: ${kind}, ${ans.points.length} points, ${meas}${ans.address ? ", " + ans.address : ""} | ${pts}`);
+      return;
+    }
     // Map: format as readable text
     if (q.type === "map" && typeof ans === "object") {
       const parts = [];
@@ -2107,9 +2120,21 @@ function renderForm(form) {
       mBlock.dataset.qtype = q.type;
       const mapId = "map-" + q.id;
       const mapData = { lat: q.mapLat, lng: q.mapLng };
+      const _shapeOrder = ["point", "polyline", "polygon"];
+      const _wanted = (Array.isArray(q.mapShapes) && q.mapShapes.length) ? q.mapShapes : ["point"];
+      const mapShapes = _shapeOrder.filter(s => _wanted.includes(s));
+      if (!mapShapes.length) mapShapes.push("point");
+      const hasDrawModes = mapShapes.some(s => s !== "point");
+      const _shapeLbl = { point: "Point", polyline: "Line", polygon: "Area" };
       mBlock.innerHTML = `
         <div class="q-label">${esc(q.title)}${req}</div>
         ${q.subtitle ? `<div class="q-subtitle">${q.subtitle}</div>` : ""}
+        ${hasDrawModes ? `<div id="${mapId}-tools" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+          ${mapShapes.length > 1 ? mapShapes.map(s => `<button type="button" class="map-tbtn" data-shape="${s}">${_shapeLbl[s]}</button>`).join("") : ""}
+          <span style="flex:1"></span>
+          <button type="button" class="map-tbtn" data-act="undo">Undo</button>
+          <button type="button" class="map-tbtn" data-act="clear">Clear</button>
+        </div>` : ""}
         <div id="${mapId}" style="height:220px;border-radius:10px;border:1px solid var(--border);overflow:hidden;position:relative;background:#e8f4f0;margin-bottom:8px">
           <div id="${mapId}-inner" style="width:100%;height:100%"></div>
           ${q.mapAllowGps !== false ? `
@@ -2146,15 +2171,146 @@ function renderForm(form) {
         function setPin(lat, lng) {
           if (marker) map.removeLayer(marker);
           marker = L.marker([lat, lng]).addTo(map);
-          answers[q.id] = { lat, lng, address: document.getElementById(mapId + "-addr")?.value || "" };
+          answers[q.id] = { shape: "point", lat, lng, address: document.getElementById(mapId + "-addr")?.value || "" };
           const coordsEl = document.getElementById(mapId + "-coords");
           if (coordsEl) coordsEl.textContent = `(pin) ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
         }
 
+        // ── Drawing modes: point / polyline (line) / polygon (area) ──
+        let curShape = mapShapes[0];
+        let verts = [];            // [[lat, lng], ...] for line / area
+        let vMarkers = [];
+        let pathLayer = null;
+        const drawGroup = L.layerGroup().addTo(map);
+        const MIN_PTS = { polyline: 2, polygon: 3 };
+        const round6 = n => Math.round(n * 1e6) / 1e6;
+        const fmtLen = m => m < 1000 ? Math.round(m) + " m" : (m / 1000).toFixed(2) + " km";
+        const fmtArea = m2 => m2 < 10000
+          ? Math.round(m2).toLocaleString("en-US") + " m²"
+          : (m2 / 10000).toFixed(2) + " ha (" + Math.round(m2).toLocaleString("en-US") + " m²)";
+        const pathLen = (pts, closed) => {
+          let d = 0;
+          for (let i = 1; i < pts.length; i++) d += L.latLng(pts[i - 1]).distanceTo(L.latLng(pts[i]));
+          if (closed && pts.length > 2) d += L.latLng(pts[pts.length - 1]).distanceTo(L.latLng(pts[0]));
+          return d;
+        };
+        const geoArea = pts => {   // geodesic polygon area in m²
+          const R = 6378137, d2r = Math.PI / 180, n = pts.length;
+          if (n < 3) return 0;
+          let a = 0;
+          for (let i = 0; i < n; i++) {
+            const p1 = pts[i], p2 = pts[(i + 1) % n];
+            a += ((p2[1] - p1[1]) * d2r) * (2 + Math.sin(p1[0] * d2r) + Math.sin(p2[0] * d2r));
+          }
+          return Math.abs(a * R * R / 2);
+        };
+        function updateInfo() {
+          const el = document.getElementById(mapId + "-coords");
+          if (!el) return;
+          const a = answers[q.id];
+          if (curShape === "point") {
+            if (!a) el.textContent = hasDrawModes ? "Click the map to drop a pin." : "";
+            return;
+          }
+          const need = MIN_PTS[curShape];
+          if (verts.length < need) {
+            el.textContent = verts.length
+              ? verts.length + " point" + (verts.length > 1 ? "s" : "") + " — add at least " + (need - verts.length) + " more."
+              : (curShape === "polyline" ? "Click the map to add points along the line." : "Click the map to add the corners of the area.");
+          } else if (curShape === "polyline") {
+            el.textContent = "(line) " + verts.length + " points · " + fmtLen(a.length_m) + " · drag a point to adjust";
+          } else {
+            el.textContent = "(area) " + verts.length + " points · " + fmtArea(a.area_m2) + " · perimeter " + fmtLen(a.perimeter_m);
+          }
+        }
+        function commit() {
+          if (curShape === "point") { updateInfo(); return; }
+          const addr = document.getElementById(mapId + "-addr")?.value || "";
+          if (verts.length >= MIN_PTS[curShape]) {
+            const c = L.latLngBounds(verts).getCenter();
+            const a = {
+              shape: curShape,
+              points: verts.map(v => [round6(v[0]), round6(v[1])]),
+              lat: round6(c.lat), lng: round6(c.lng), address: addr,
+            };
+            if (curShape === "polyline") a.length_m = Math.round(pathLen(verts, false));
+            else { a.area_m2 = Math.round(geoArea(verts)); a.perimeter_m = Math.round(pathLen(verts, true)); }
+            answers[q.id] = a;
+          } else {
+            delete answers[q.id];
+          }
+          updateInfo();
+        }
+        function refreshPath() {
+          if (pathLayer) { drawGroup.removeLayer(pathLayer); pathLayer = null; }
+          if (verts.length < 2) return;
+          const o = { color: "#14a28a", weight: 3, fillOpacity: 0.2, interactive: false };
+          pathLayer = (curShape === "polygon" && verts.length >= 3) ? L.polygon(verts, o) : L.polyline(verts, o);
+          pathLayer.addTo(drawGroup);
+        }
+        function redraw() {
+          vMarkers.forEach(m => drawGroup.removeLayer(m));
+          vMarkers = [];
+          verts.forEach((v, i) => {
+            const m = L.marker(v, {
+              draggable: !mapLocked, keyboard: false,
+              icon: L.divIcon({ className: "", html: '<div class="map-vtx' + (i === 0 ? " first" : "") + '"></div>', iconSize: [14, 14], iconAnchor: [7, 7] }),
+            });
+            m.on("drag", ev => { const ll = ev.target.getLatLng(); verts[i] = [ll.lat, ll.lng]; refreshPath(); });
+            m.on("dragend", commit);
+            m.addTo(drawGroup);
+            vMarkers.push(m);
+          });
+          refreshPath();
+          commit();
+        }
+        function clearPin() { if (marker) { map.removeLayer(marker); marker = null; } }
+        function clearDrawing() { drawGroup.clearLayers(); vMarkers = []; pathLayer = null; verts = []; }
+        function syncToolbar() {
+          const tb = document.getElementById(mapId + "-tools");
+          if (tb) tb.querySelectorAll("[data-shape]").forEach(b => b.classList.toggle("active", b.dataset.shape === curShape));
+        }
+        function setShape(s) {
+          if (s === curShape || mapLocked) return;
+          curShape = s;
+          clearPin(); clearDrawing(); delete answers[q.id];
+          syncToolbar(); updateInfo();
+        }
+        function clearAll() {
+          clearPin(); clearDrawing(); delete answers[q.id];
+          updateInfo();
+        }
+        function undoLast() {
+          if (curShape === "point") { clearAll(); return; }
+          if (!verts.length) return;
+          verts.pop(); redraw();
+        }
+        function restoreShape(s) {
+          curShape = s.shape; syncToolbar();
+          verts = s.points.filter(p => Array.isArray(p) && p.length >= 2).map(p => [Number(p[0]), Number(p[1])]);
+          const ae = document.getElementById(mapId + "-addr");
+          if (ae && s.address) ae.value = s.address;
+          redraw();
+          if (verts.length) map.fitBounds(L.latLngBounds(verts), { maxZoom: 18, padding: [20, 20] });
+        }
+        const toolsEl = document.getElementById(mapId + "-tools");
+        if (toolsEl) {
+          toolsEl.addEventListener("click", ev => {
+            const b = ev.target.closest("button");
+            if (!b || mapLocked) return;
+            if (b.dataset.shape) setShape(b.dataset.shape);
+            else if (b.dataset.act === "undo") undoLast();
+            else if (b.dataset.act === "clear") clearAll();
+          });
+        }
+        syncToolbar(); updateInfo();
+
         // Restore a pin saved before the page reloaded.
         if (_savedDraft && _savedDraft.fields && _savedDraft.fields[q.id]) {
           const savedMap = _savedDraft.fields[q.id];
-          if (savedMap.lat != null && savedMap.lng != null) {
+          if (savedMap.shape && savedMap.shape !== "point" && Array.isArray(savedMap.points) && mapShapes.includes(savedMap.shape)) {
+            restoreShape(savedMap);
+          } else if (savedMap.lat != null && savedMap.lng != null) {
             map.setView([savedMap.lat, savedMap.lng], zoom);
             setPin(savedMap.lat, savedMap.lng);
             const addrElRestore = document.getElementById(mapId + "-addr");
@@ -2165,6 +2321,7 @@ function renderForm(form) {
 
         map.on("click", e => {
           if (mapLocked) return;
+          if (curShape !== "point") { verts.push([e.latlng.lat, e.latlng.lng]); redraw(); return; }
           setPin(e.latlng.lat, e.latlng.lng);
           // Reverse geocode
           fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${e.latlng.lat}&lon=${e.latlng.lng}`)
@@ -2199,7 +2356,7 @@ function renderForm(form) {
             const it = sugItems[i];
             if (!it || mapLocked) return;
             map.setView([it.lat, it.lng], Math.max(zoom, 16));
-            setPin(it.lat, it.lng);
+            if (curShape === "point") setPin(it.lat, it.lng);
             addrEl.value = it.full;
             if (answers[q.id]) answers[q.id].address = it.full;
             closeSug();
@@ -2283,8 +2440,8 @@ function renderForm(form) {
             navigator.geolocation.getCurrentPosition(pos => {
               const lat = pos.coords.latitude, lng = pos.coords.longitude;
               map.setView([lat, lng], zoom);
-              setPin(lat, lng);
-              fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`)
+              if (curShape === "point") setPin(lat, lng);
+              if (curShape === "point") fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`)
                 .then(r => r.json()).then(d => {
                   const addr = d.display_name || "";
                   const ae = document.getElementById(mapId + "-addr");
@@ -2311,6 +2468,9 @@ function renderForm(form) {
             const sl = document.getElementById(mapId + "-sug");
             if (sl) { sl.classList.remove("open"); sl.innerHTML = ""; }
           }
+          const tb = document.getElementById(mapId + "-tools");
+          if (tb) tb.querySelectorAll("button").forEach(b => { b.disabled = locked; });
+          vMarkers.forEach(m => { if (m.dragging) { locked ? m.dragging.disable() : m.dragging.enable(); } });
           if (gpsBtn) gpsBtn.disabled = locked;
         }
         window.__wfMaps = window.__wfMaps || {};

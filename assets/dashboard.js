@@ -1415,6 +1415,14 @@ function buildCsv(rows, questions) {
           return pay && Number.isFinite(Number(pay.amount)) ? Number(pay.amount) : "";
         }
         if (q.type === "map" && raw && typeof raw === "object") {
+          if ((raw.shape === "polyline" || raw.shape === "polygon") && Array.isArray(raw.points) && raw.points.length) {
+            const ring = raw.points.map(p => p[1] + " " + p[0]);   // WKT is "lng lat"
+            const isPoly = raw.shape === "polygon";
+            if (isPoly) ring.push(ring[0]);
+            const wkt = (isPoly ? "POLYGON((" : "LINESTRING(") + ring.join(", ") + (isPoly ? "))" : ")");
+            const meas = isPoly ? "area " + raw.area_m2 + " m2" : "length " + raw.length_m + " m";
+            return [raw.address, meas, wkt].filter(Boolean).join(" | ");
+          }
           const lat = Number(raw.lat), lng = Number(raw.lng);
           const parts = [];
           if (raw.address) parts.push(String(raw.address));
@@ -1500,6 +1508,18 @@ function renderAnswerCell(q, val, allAnswers) {
   if (q.type === "map" && val && typeof val === "object") {
     const lat = Number(val.lat), lng = Number(val.lng);
     const addr = val.address ? esc(String(val.address)) : "";
+    if ((val.shape === "polyline" || val.shape === "polygon") && Array.isArray(val.points)) {
+      const isPoly = val.shape === "polygon";
+      const fm = m => m < 1000 ? Math.round(m) + " m" : (m / 1000).toFixed(2) + " km";
+      const fa = m2 => m2 < 10000 ? Math.round(m2) + " m²" : (m2 / 10000).toFixed(2) + " ha (" + Math.round(m2) + " m²)";
+      const meas = isPoly ? fa(Number(val.area_m2) || 0) : fm(Number(val.length_m) || 0);
+      const list = val.points.map(p => esc(p[0] + ", " + p[1])).join("<br>");
+      let out = (addr ? addr + "<br>" : "") + (isPoly ? "Area" : "Line") + " · " + val.points.length + " pts · " + esc(meas);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        out += '<br><a href="https://www.google.com/maps?q=' + lat + "," + lng + '" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">View on map</a>';
+      }
+      return out + '<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--text-muted);font-size:12px">Points</summary><div style="font-size:12px;white-space:nowrap">' + list + "</div></details>";
+    }
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return addr;
     return (addr ? addr + "<br>" : "")
          + '<a href="https://www.google.com/maps?q=' + lat + "," + lng + '" target="_blank" rel="noopener" '

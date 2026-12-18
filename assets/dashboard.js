@@ -932,46 +932,96 @@ async function updateWorkspace(wsId) {
   openWorkspace(wsId);
 }
 
+// ── Hapus file storage milik form / workspace ─────────────────
+// Utama: edge function "cleanup-form-storage" (service role → menghapus semua
+// file, termasuk yang diupload member lain, tanpa terhalang RLS).
+// Cadangan: jika fungsi belum di-deploy, hapus dari browser dengan path yang benar.
+async function listStoragePaths(bucket, prefix) {
+  const out = [];
+  async function walk(dir) {
+    for (let offset = 0; ; ) {
+      const { data, error } = await _sb.storage.from(bucket).list(dir, { limit: 1000, offset });
+      if (error) throw error;
+      if (!data?.length) break;
+      for (const it of data) {
+        const full = dir ? `${dir}/${it.name}` : it.name;
+        if (it.id == null) await walk(full); else out.push(full);
+      }
+      if (data.length < 1000) break;
+      offset += data.length;
+    }
+  }
+  await walk(prefix);
+  return out;
+}
+
+async function removeStoragePaths(bucket, paths) {
+  const unique = [...new Set(paths)].filter(Boolean);
+  for (let i = 0; i < unique.length; i += 100) {
+    const { error } = await _sb.storage.from(bucket).remove(unique.slice(i, i + 100));
+    if (error) throw error;
+  }
+}
+
+async function purgeStorageClientSide(formIds) {
+  if (!formIds.length) return;
+  const { data: forms } = await _sb.from("forms").select("id, questions, settings").in("id", formIds);
+  const { data: rows }  = await _sb.from("form_uploads").select("file_path").in("form_id", formIds);
+  const media = [], uploads = (rows || []).map(r => r.file_path);
+  const re = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/form-media\/([^"'\s?\\)]+)/g;
+  for (const f of forms || []) {
+    media.push(...await listStoragePaths("form-media", f.id));
+    media.push(...await listStoragePaths("form-media", `forms/${f.id}`));
+    uploads.push(...await listStoragePaths("response-uploads", f.id));
+    const text = JSON.stringify([f.questions, f.settings]);
+    let m; while ((m = re.exec(text))) { try { media.push(decodeURIComponent(m[1])); } catch { media.push(m[1]); } }
+  }
+  await removeStoragePaths("form-media", media);
+  await removeStoragePaths("response-uploads", uploads);
+}
+
+// payload: { form_id } atau { workspace_id }. Mengembalikan true jika semua file terhapus.
+async function purgeFormStorage(payload) {
+  try {
+    const { error } = await _sb.functions.invoke("cleanup-form-storage", { body: payload });
+    if (!error) return true;
+    // 403/500 dari fungsi = benar-benar gagal. Selain itu (404 / jaringan) = fungsi belum ada.
+    const status = error.context?.status;
+    if (status && status !== 404) throw error;
+  } catch (e) {
+    if (e?.context?.status && e.context.status !== 404) {
+      console.error("cleanup-form-storage failed:", e);
+      return false;
+    }
+  }
+  try {
+    let formIds;
+    if (payload.form_id) formIds = [payload.form_id];
+    else {
+      const { data } = await _sb.from("forms").select("id").eq("workspace_id", payload.workspace_id);
+      formIds = (data || []).map(f => f.id);
+    }
+    await purgeStorageClientSide(formIds);
+    return true;
+  } catch (e) {
+    console.error("client-side storage cleanup failed:", e);
+    return false;
+  }
+}
+
 // ── Delete workspace ──────────────────────────────────────────
 function openDeleteWsModal(ws) {
   openConfirm(
     `Delete "${ws.name}"?`,
     "All forms and responses in this workspace will be permanently deleted. This cannot be undone.",
     async () => {
-      // 1. Ambil semua form_id dalam workspace
-      const { data: wsForms } = await _sb
-        .from("forms")
-        .select("id")
-        .eq("workspace_id", ws.id);
-
-      const formIds = wsForms?.map(f => f.id) || [];
-
-      // 2. Hapus response-uploads via Storage API
-      if (formIds.length) {
-        const { data: uploadFiles } = await _sb
-          .from("form_uploads")
-          .select("file_path")
-          .in("form_id", formIds);
-
-        if (uploadFiles?.length) {
-          const paths = uploadFiles.map(f => f.file_path);
-          await _sb.storage.from("response-uploads").remove(paths);
-        }
-
-        // 3. Hapus form-media tiap form via Storage API
-        for (const fid of formIds) {
-          const { data: mediaFiles } = await _sb.storage
-            .from("form-media")
-            .list(`forms/${fid}`);
-
-          if (mediaFiles?.length) {
-            const mediaPaths = mediaFiles.map(f => `forms/${fid}/${f.name}`);
-            await _sb.storage.from("form-media").remove(mediaPaths);
-          }
-        }
+      // 1. Hapus semua file storage (gambar builder + upload responden) semua form di workspace
+      if (!(await purgeFormStorage({ workspace_id: ws.id }))) {
+        toast("Failed to delete workspace files. Nothing was deleted, please try again.", "error");
+        return;
       }
 
-      // 4. Hapus workspace via RPC
+      // 2. Hapus workspace via RPC (cascade: forms, responses, form_uploads)
       const { error } = await _sb.rpc("delete_workspace_with_cleanup", {
         p_workspace_id: ws.id,
       });
@@ -1205,28 +1255,13 @@ async function renameForm(formId) {
 
 function openDeleteForm(formId, title) {
   openConfirm(`Delete "${title}"?`, "All responses will be permanently deleted. This cannot be undone.", async () => {
-    // 1. Hapus response-uploads via Storage API
-    const { data: uploadFiles } = await _sb
-      .from("form_uploads")
-      .select("file_path")
-      .eq("form_id", formId);
-
-    if (uploadFiles?.length) {
-      const paths = uploadFiles.map(f => f.file_path);
-      await _sb.storage.from("response-uploads").remove(paths);
+    // 1. Hapus semua file storage form ini (gambar builder + upload responden)
+    if (!(await purgeFormStorage({ form_id: formId }))) {
+      toast("Failed to delete form files. Nothing was deleted, please try again.", "error");
+      return;
     }
 
-    // 2. Hapus form-media via Storage API
-    const { data: mediaFiles } = await _sb.storage
-      .from("form-media")
-      .list(`forms/${formId}`);
-
-    if (mediaFiles?.length) {
-      const mediaPaths = mediaFiles.map(f => `forms/${formId}/${f.name}`);
-      await _sb.storage.from("form-media").remove(mediaPaths);
-    }
-
-    // 3. Hapus form via RPC
+    // 2. Hapus form via RPC (cascade: responses, form_uploads)
     const { error } = await _sb.rpc("delete_form_with_cleanup", {
       p_form_id: formId,
     });

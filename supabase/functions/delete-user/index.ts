@@ -6,7 +6,7 @@
  *
  * Menghapus akun user yang sedang login secara permanen:
  * 1. Verifikasi JWT user dari header Authorization
- * 2. Hapus data di tabel profiles (cascades ke tabel lain via FK)
+ * 2. Hapus file storage form milik user, lalu data di tabel profiles (cascades ke tabel lain via FK)
  * 3. Hapus auth user via Admin API
  *
  * Returns:
@@ -16,6 +16,7 @@
  */
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { purgeFormStorage } from "../_shared/storage-cleanup.ts";
 
 const SUPABASE_URL          = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY     = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -64,6 +65,23 @@ Deno.serve(async (req) => {
   // ── 2. Hapus data user (profiles + cascade) ────────────────
   // Admin client untuk operasi yang butuh service role
   const sbAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+
+  // Hapus semua file storage dari form di workspace milik user ini.
+  // (Baris database ikut terhapus lewat FK cascade, tapi file di Storage tidak.)
+  try {
+    const { data: wsList } = await sbAdmin.from("workspaces").select("id").eq("owner_id", user.id);
+    const wsIds = (wsList || []).map((w) => w.id);
+    if (wsIds.length) {
+      const { data: forms } = await sbAdmin.from("forms").select("id").in("workspace_id", wsIds);
+      await purgeFormStorage(sbAdmin, (forms || []).map((f) => f.id));
+    }
+  } catch (e) {
+    // Batalkan: kalau lanjut, file jadi yatim tanpa bisa dilacak lagi
+    console.error("Storage cleanup error:", e);
+    return new Response(JSON.stringify({ error: "Failed to clean up storage" }), {
+      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
 
   const { error: profileErr } = await sbAdmin
     .from("profiles")

@@ -1410,6 +1410,17 @@ function buildCsv(rows, questions) {
       i + 1,
       ...questions.map(q => {
         const raw = r.answers?.[q.id] ?? "";
+        if (q.type === "payment") {
+          const pay = r.answers?.__payment__?.[q.id];
+          return pay && Number.isFinite(Number(pay.amount)) ? Number(pay.amount) : "";
+        }
+        if (q.type === "map" && raw && typeof raw === "object") {
+          const lat = Number(raw.lat), lng = Number(raw.lng);
+          const parts = [];
+          if (raw.address) parts.push(String(raw.address));
+          if (Number.isFinite(lat) && Number.isFinite(lng)) parts.push(lat.toFixed(6) + ", " + lng.toFixed(6));
+          return parts.join(" | ");
+        }
         const s = String(raw);
         if (r.answers?.__qty__ && ["choice","checkbox","multiselect","dropdown"].includes(q.type) && s) {
           const qtyMap = r.answers.__qty__[q.id];
@@ -1477,6 +1488,24 @@ function esc(str) {
 
 // Render a response cell: file_upload answers become anchor links with the original filename
 function renderAnswerCell(q, val, allAnswers) {
+  // Payment column: show the amount that was paid (saved in answers.__payment__ at submit)
+  if (q.type === "payment") {
+    const pay = allAnswers && allAnswers.__payment__ && allAnswers.__payment__[q.id];
+    if (!pay) return "";
+    if (pay.label) return esc(String(pay.label));
+    const n = Number(pay.amount);
+    return Number.isFinite(n) ? "Rp" + n.toLocaleString("en-US") : "";
+  }
+  // Map answers are stored as an object {lat, lng, address} — String() would give "[object Object]"
+  if (q.type === "map" && val && typeof val === "object") {
+    const lat = Number(val.lat), lng = Number(val.lng);
+    const addr = val.address ? esc(String(val.address)) : "";
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return addr;
+    return (addr ? addr + "<br>" : "")
+         + '<a href="https://www.google.com/maps?q=' + lat + "," + lng + '" target="_blank" rel="noopener" '
+         + 'style="color:var(--teal);text-decoration:underline;white-space:nowrap">'
+         + lat.toFixed(6) + ", " + lng.toFixed(6) + "</a>";
+  }
   const s = String(val ?? "");
   if (q.type === "file_upload" && s.includes("||https://wateform.my.id/storage/")) {
     const sep      = s.indexOf("||");

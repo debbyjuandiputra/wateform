@@ -13,15 +13,12 @@
 
   let _sb = null;
   function sb() {
-    if (!window.__WfSupabaseClient && window.supabase) {
-      window.__WfSupabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    if (!_sb && window.supabase) {
+      _sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
         auth: { persistSession: true, storageKey: "wf-session", autoRefreshToken: true, detectSessionInUrl: false },
       });
     }
-    if (!_sb && window.__WfSupabaseClient) {
-      _sb = window.__WfSupabaseClient;
-    }
-    return _sb || window.__WfSupabaseClient || null;
+    return _sb;
   }
 
   // ── Badge control ──────────────────────────────────────────────

@@ -3,14 +3,14 @@ const SUPABASE_URL      = "https://zaaqlfxtymuafalkeftd.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InphYXFsZnh0eW11YWZhbGtlZnRkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU4Nzg2NjMsImV4cCI6MjEwMTQ1NDY2M30.NKBBX7Qcb4T22tvAjjAzh4Scmbt-bJN1kb1ADBr6Bro";
 const BASE_URL = window.location.origin;
 
-const _sb = window.__WfSupabaseClient || (window.supabase ? (window.__WfSupabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+const _sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession:     true,
     storageKey:         "wf-session",
     autoRefreshToken:   true,
     detectSessionInUrl: false,
   },
-})) : null);
+});
 
 // ── Question type definitions ─────────────────────────────────
 const Q_TYPES = [
@@ -733,14 +733,6 @@ function openEditModal(idx) {
     body.appendChild(makeField("Placeholder", "input",
       { type:"text", id:"em-placeholder", value: q.placeholder, maxlength:"120" }
     ));
-  }
-
-  if (q.type === "long") {
-    [["minWords","Minimum words"],["maxWords","Maximum words"],["minChars","Minimum characters"],["maxChars","Maximum characters"]].forEach(([key, label]) => {
-      body.appendChild(makeField(label, "input",
-        { type:"number", id:"em-"+key, value: q[key] || "", min:"1", step:"1", placeholder:"No limit" }
-      ));
-    });
   }
 
   if (q.type === "number") {
@@ -2381,15 +2373,6 @@ function saveEditToMemory() {
   q.title       = get("em-title")?.value || "";
   q.subtitle    = get("em-subtitle")?.innerHTML || "";
   q.placeholder = get("em-placeholder")?.value || "";
-  if (q.type === "long") {
-    ["minWords","maxWords","minChars","maxChars"].forEach(k => {
-      const n = parseInt(get("em-"+k)?.value, 10);
-      q[k] = n > 0 ? n : null;
-    });
-    // Max must not be lower than min
-    if (q.minWords && q.maxWords) q.maxWords = Math.max(q.minWords, q.maxWords);
-    if (q.minChars && q.maxChars) q.maxChars = Math.max(q.minChars, q.maxChars);
-  }
   if (q.type === "number") {
     q.numPrefix = get("em-num-prefix")?.value ?? "";
     q.numSuffix = get("em-num-suffix")?.value ?? "";

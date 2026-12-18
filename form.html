@@ -896,6 +896,264 @@ var paymentState = {};
 // Total from linked calculation per payment field id
 var paymentTotals = {};
 
+// ── Draft persistence ───────────────────────────────────────────────────────
+// Some payment apps (GoPay, OVO, DANA, mobile banking, etc.) force the browser
+// tab to background or even get killed by the OS while the respondent is away
+// completing a QRIS payment. On some devices, coming back to the tab triggers a
+// full page reload, which used to wipe out everything the respondent had typed
+// and make an already-completed payment look "lost". To fix that we mirror the
+// in-progress form state (answers + payment status) to localStorage as the
+// respondent fills the form, and restore it on load. The draft is only cleared
+// once the respondent actually submits the form.
+var DRAFT_SCHEMA_VERSION = 1;
+var _draftSaveTimer = null;
+
+function getDraftStorageKey() {
+  try {
+    var fid = (window.form && window.form.id) ? window.form.id
+      : ((wsShort || "") + "_" + (formShort || "") + "_" + (customSlug || "") + "_" + window.location.pathname);
+    return "wf_draft_" + fid;
+  } catch (_) { return "wf_draft_unknown"; }
+}
+
+// Reads the *visible* DOM state for every rendered field so that, together
+// with `answers` / `quantityMap`, we can faithfully rebuild both the
+// underlying data and the on-screen selection state after a reload.
+function collectRawFieldState() {
+  var out = {};
+  try {
+    var cardEl = window.__wfCard;
+    if (!cardEl || typeof window.questions === "undefined") return out;
+    window.questions.forEach(function (q) {
+      var block = cardEl.querySelector('.q-block[data-qid="' + CSS.escape(String(q.id)) + '"]');
+      if (!block) return;
+      switch (q.type) {
+        case "checkbox": {
+          var sel = [];
+          block.querySelectorAll(".check-opt.checked").forEach(function (o) { sel.push(o.dataset.val); });
+          var otherInp = block.querySelector('[id$="-other"]');
+          out[q.id] = { sel: sel, other: otherInp ? otherInp.value : "" };
+          break;
+        }
+        case "choice": {
+          var chosen = block.querySelector(".choice-opt.selected");
+          var otherInp2 = block.querySelector('[id$="-other"]');
+          out[q.id] = { val: chosen ? chosen.dataset.val : "", other: otherInp2 ? otherInp2.value : "" };
+          break;
+        }
+        case "multiselect": {
+          var msSel = [];
+          block.querySelectorAll(".ms-opt.selected").forEach(function (o) { msSel.push(o.dataset.val); });
+          out[q.id] = { sel: msSel };
+          break;
+        }
+        case "rating": {
+          var lit = block.querySelectorAll(".star-opt.lit").length;
+          out[q.id] = { val: lit };
+          break;
+        }
+        case "toggle": {
+          var track = block.querySelector(".toggle-track");
+          out[q.id] = { on: !!(track && track.classList.contains("on")) };
+          break;
+        }
+        case "likert": {
+          var rows = {};
+          block.querySelectorAll(".likert-radio:checked").forEach(function (r) { rows[r.dataset.row] = r.dataset.val; });
+          out[q.id] = rows;
+          break;
+        }
+        case "matrix": {
+          var cells = [];
+          block.querySelectorAll(".matrix-cell.selected").forEach(function (c) { cells.push(c.dataset.row + "," + c.dataset.col); });
+          out[q.id] = cells;
+          break;
+        }
+        case "data_table": {
+          var cellsVal = {};
+          block.querySelectorAll(".dt-user-input").forEach(function (i) { if (i.value) cellsVal[i.dataset.ri + "," + i.dataset.ci] = i.value; });
+          out[q.id] = cellsVal;
+          break;
+        }
+        case "multi_input": {
+          var miVals = {};
+          block.querySelectorAll("[data-fi]").forEach(function (i) { miVals[i.dataset.fi] = i.value; });
+          out[q.id] = miVals;
+          break;
+        }
+        case "ranking": {
+          var order = [];
+          block.querySelectorAll(".rank-item .rank-text").forEach(function (t) { order.push(t.textContent); });
+          out[q.id] = order;
+          break;
+        }
+        case "emoji_rating": {
+          var emBtn = block.querySelector(".emoji-btn.selected");
+          out[q.id] = { val: emBtn ? emBtn.dataset.val : "" };
+          break;
+        }
+        case "nps_score": {
+          var npsBtn = block.querySelector(".nps-btn.selected");
+          out[q.id] = { val: npsBtn ? npsBtn.dataset.val : "" };
+          break;
+        }
+        case "slider": {
+          var slEl = block.querySelector("#q-" + q.id);
+          out[q.id] = { val: slEl ? slEl.value : "" };
+          break;
+        }
+        case "color": {
+          var colEl = block.querySelector("#q-" + q.id);
+          out[q.id] = { val: colEl ? colEl.value : "" };
+          break;
+        }
+        case "password": {
+          var pwEl = block.querySelector("#q-" + q.id);
+          out[q.id] = { val: pwEl ? pwEl.value : "" };
+          break;
+        }
+        case "dropdown": {
+          var ddSel = block.querySelector("select#q-" + q.id);
+          if (ddSel) { out[q.id] = { val: ddSel.value }; }
+          else {
+            var ddTrig = block.querySelector("#q-" + q.id);
+            out[q.id] = { val: ddTrig ? ddTrig.value : "" };
+          }
+          break;
+        }
+        case "phone": {
+          var phEl  = block.querySelector("#q-" + q.id);
+          var phPre = block.querySelector("#q-" + q.id + "-prefix");
+          out[q.id] = { val: phEl ? phEl.value : "", prefix: phPre ? phPre.value : "" };
+          break;
+        }
+        case "map": {
+          var ans = window.answers ? window.answers[q.id] : null;
+          if (ans && typeof ans === "object") out[q.id] = { lat: ans.lat, lng: ans.lng, address: ans.address };
+          break;
+        }
+        case "file_upload": {
+          var hadFile = window.answers && typeof window.answers[q.id] === "string" && window.answers[q.id].indexOf("[Attached:") === 0;
+          out[q.id] = { hadFile: !!hadFile };
+          break;
+        }
+        default: {
+          var genEl = block.querySelector("#q-" + q.id);
+          if (genEl && "value" in genEl) out[q.id] = { val: genEl.value };
+          break;
+        }
+      }
+    });
+  } catch (_) { /* best-effort only */ }
+  return out;
+}
+
+var _draftSubmitted = false; // true once the form has been successfully submitted
+
+function saveDraftToLocalStorage() {
+  try {
+    if (_draftSubmitted) return; // never resurrect a draft after a successful submit
+    if (typeof window.questions === "undefined" || typeof window.answers === "undefined") return;
+    var draft = {
+      v: DRAFT_SCHEMA_VERSION,
+      savedAt: Date.now(),
+      page: (typeof window.__wfCurrentPage === "number" ? window.__wfCurrentPage : 0),
+      answers: window.answers,
+      quantityMap: window.quantityMap || {},
+      paymentState: paymentState,
+      paymentTotals: paymentTotals,
+      fields: collectRawFieldState(),
+    };
+    localStorage.setItem(getDraftStorageKey(), JSON.stringify(draft));
+  } catch (_) { /* storage full / blocked in this browser — never fatal, we just lose autosave */ }
+}
+
+function scheduleDraftSave() {
+  if (_draftSubmitted) return;
+  if (_draftSaveTimer) clearTimeout(_draftSaveTimer);
+  _draftSaveTimer = setTimeout(saveDraftToLocalStorage, 300);
+}
+
+function loadDraftFromLocalStorage() {
+  try {
+    var raw = localStorage.getItem(getDraftStorageKey());
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== DRAFT_SCHEMA_VERSION) return null;
+    return parsed;
+  } catch (_) { return null; }
+}
+
+function clearDraftFromLocalStorage() {
+  _draftSubmitted = true; // stop any in-flight/queued autosave from recreating the draft
+  if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
+  try { localStorage.removeItem(getDraftStorageKey()); } catch (_) {}
+}
+
+// Autosave on literally any interaction inside the form. Registered on
+// `document` in the CAPTURE phase so it always fires during the event's
+// downward pass — before any inner handler further down the tree can call
+// stopPropagation() and prevent it from bubbling back up.
+["input", "change", "click", "drop", "dragend"].forEach(function (evt) {
+  document.addEventListener(evt, function () { scheduleDraftSave(); }, true);
+});
+// Also catch the moment the respondent leaves the tab to go pay (or for any
+// other reason) — covers the split second before our debounce timer fires.
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "hidden") saveDraftToLocalStorage();
+});
+
+// ── Resume checking a QRIS payment that was already in flight before a reload ──
+async function checkFormPaymentStatusOnce(refNo) {
+  try {
+    var sessionData = await sb.auth.getSession();
+    var token = sessionData && sessionData.data && sessionData.data.session ? sessionData.data.session.access_token : null;
+    var checkRes = await fetch(SUPABASE_URL + "/functions/v1/check-form-payment-qris", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + (token || SUPABASE_ANON_KEY),
+        "apikey": SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify({ ref_no: refNo }),
+    });
+    return await checkRes.json();
+  } catch (_) { return null; }
+}
+
+function resumeQrisPollingOnLoad() {
+  if (typeof window.questions === "undefined") return;
+  window.questions.forEach(function (q) {
+    if (q.type !== "payment") return;
+    var state = paymentState[q.id];
+    if (!state || state.paid || !state.refNo) return;
+    // There is an unresolved transaction carried over from before the reload —
+    // keep checking in the background exactly like the live-session poller
+    // does, so a payment completed while the respondent was away still gets
+    // detected automatically instead of looking "ignored".
+    if (!state.bgPollSince) state.bgPollSince = Date.now();
+    var timerKey = "_qrisResumeTimer_" + q.id;
+    function poll() {
+      checkFormPaymentStatusOnce(state.refNo).then(function (data) {
+        if (!data) return;
+        if (data.status === "success") {
+          if (window[timerKey]) { clearInterval(window[timerKey]); window[timerKey] = null; }
+          paymentState[q.id] = { paid: true, refNo: state.refNo, amount: state.amount };
+          saveDraftToLocalStorage();
+          if (typeof updatePaymentFields === "function") updatePaymentFields();
+        } else if (data.status === "expired") {
+          if (window[timerKey]) { clearInterval(window[timerKey]); window[timerKey] = null; }
+          if (paymentState[q.id]) { paymentState[q.id].refNo = null; paymentState[q.id].bgPollSince = null; }
+          saveDraftToLocalStorage();
+          if (typeof updatePaymentFields === "function") updatePaymentFields();
+        }
+      }).catch(function () {});
+    }
+    poll();
+    window[timerKey] = setInterval(poll, 4000);
+  });
+}
+
 function getSubmitBtns() {
   return [
     document.getElementById("submit-btn-wa"),
@@ -1148,7 +1406,8 @@ function openQrisModal(paymentFieldId) {
   // Rate limiting: cek jeda 15 detik sejak terakhir generate QRIS
   var remaining = getQrisFormCooldownRemaining();
   if (remaining > 0) {
-    alert("Please wait " + remaining + " seconds before creating a new QRIS.");    return;
+    alert("Please wait " + remaining + " seconds before creating a new QRIS.");
+    return;
   }
   var modal = document.createElement("div");
   modal.className = "qris-modal-backdrop";
@@ -1223,7 +1482,6 @@ function openQrisModal(paymentFieldId) {
 
 // ── Reopen QRIS modal menggunakan qris_data yang tersimpan (tanpa generate ulang) ──
 function reopenQrisModal(paymentFieldId) {
-  if (window.lengthsOk && !window.lengthsOk()) return;
   var state = paymentState[paymentFieldId];
   if (!state || !state.qrisData || !state.refNo || state.paid) return;
 
@@ -1284,6 +1542,9 @@ function closeQrisModal(paymentFieldId) {
     // Record when background polling started so the card can show the
     // "Already paid but not detected?" link after 5 seconds.
     if (!state.bgPollSince) state.bgPollSince = Date.now();
+    // Persist immediately: the respondent is very likely about to switch
+    // apps to go pay, so don't wait for the debounce timer.
+    saveDraftToLocalStorage();
     // Refresh the card UI to show "Verifying payment..." immediately.
     updatePaymentFields();
     // Schedule periodic card refreshes so the "already paid" link appears on time.
@@ -1385,6 +1646,7 @@ async function generateFormPaymentQris(paymentFieldId, amount, fmtTotal, reportD
     paymentState[paymentFieldId].qrisData = data.qris_data;
     paymentState[paymentFieldId].fmtTotal = fmtTotal;
     delete paymentState[paymentFieldId].bgPollSince; // reset if re-opening
+    saveDraftToLocalStorage(); // persist right away — the respondent may leave for their payment app any moment now
 
     if (window._qrisTimer) clearInterval(window._qrisTimer);
 
@@ -1405,6 +1667,7 @@ async function generateFormPaymentQris(paymentFieldId, amount, fmtTotal, reportD
           clearInterval(window._qrisCountdown); window._qrisCountdown = null;
           if (window._qrisBgUiInterval) { clearInterval(window._qrisBgUiInterval); window._qrisBgUiInterval = null; }
           paymentState[paymentFieldId] = { paid: true, refNo: refNo, amount: amount };
+          saveDraftToLocalStorage();
           closeQrisModal(paymentFieldId);
           updatePaymentFields();
         } else if (checkData.status === "expired") {
@@ -1415,6 +1678,7 @@ async function generateFormPaymentQris(paymentFieldId, amount, fmtTotal, reportD
             paymentState[paymentFieldId].refNo = null;
             paymentState[paymentFieldId].bgPollSince = null;
           }
+          saveDraftToLocalStorage();
           updatePaymentFields();
           if (checkEl) checkEl.textContent = "QRIS has expired. Close and try again.";
         } else {
@@ -1678,8 +1942,21 @@ function renderForm(form) {
   // quantityMap[qid][optionLabel] = qty — tracks qty stepper values for WA/Tele message formatting
   const quantityMap = {};
   window.answers = answers;     // expose globally for updateCalcFields()
+  window.quantityMap = quantityMap; // expose globally for saveDraftToLocalStorage()
   const fileMap   = {};   // qId → File object (for Supabase Storage upload)
   const starState = {};
+
+  // ── Restore a saved draft, if any (e.g. the respondent left to pay via a
+  // QRIS app and the browser reloaded this tab while they were away) ──
+  const _savedDraft = loadDraftFromLocalStorage();
+  if (_savedDraft) {
+    if (_savedDraft.paymentState && typeof _savedDraft.paymentState === "object") {
+      Object.keys(_savedDraft.paymentState).forEach(function (pid) { paymentState[pid] = _savedDraft.paymentState[pid]; });
+    }
+    if (_savedDraft.paymentTotals && typeof _savedDraft.paymentTotals === "object") {
+      Object.keys(_savedDraft.paymentTotals).forEach(function (pid) { paymentTotals[pid] = _savedDraft.paymentTotals[pid]; });
+    }
+  }
 
   document.title = `${form.title} — WateForm`;
 
@@ -1689,6 +1966,7 @@ function renderForm(form) {
 
   const card = document.createElement("div");
   card.className = "form-card";
+  window.__wfCard = card; // expose globally for collectRawFieldState()
 
   // Header
   card.innerHTML = `
@@ -1858,6 +2136,18 @@ function renderForm(form) {
           if (coordsEl) coordsEl.textContent = `(pin) ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
         }
 
+        // Restore a pin saved before the page reloaded.
+        if (_savedDraft && _savedDraft.fields && _savedDraft.fields[q.id]) {
+          const savedMap = _savedDraft.fields[q.id];
+          if (savedMap.lat != null && savedMap.lng != null) {
+            map.setView([savedMap.lat, savedMap.lng], zoom);
+            setPin(savedMap.lat, savedMap.lng);
+            const addrElRestore = document.getElementById(mapId + "-addr");
+            if (addrElRestore && savedMap.address) addrElRestore.value = savedMap.address;
+            if (answers[q.id] && savedMap.address) answers[q.id].address = savedMap.address;
+          }
+        }
+
         map.on("click", e => {
           setPin(e.latlng.lat, e.latlng.lng);
           // Reverse geocode
@@ -1941,16 +2231,6 @@ function renderForm(form) {
       case "long":
       case "paragraph":
         inputHtml = `<textarea id="q-${q.id}" class="q-input" placeholder="${esc(q.placeholder||"")}" rows="4" style="width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-raised);color:var(--text);font-size:14px;outline:none;font-family:inherit;resize:vertical"></textarea>`;
-        {
-          const id = settings.language === "id";
-          const hint = [
-            q.minWords && `Min. ${q.minWords} ${id ? "kata" : "words"}`,
-            q.maxWords && `${id ? "Maks." : "Max."} ${q.maxWords} ${id ? "kata" : "words"}`,
-            q.minChars && `Min. ${q.minChars} ${id ? "karakter" : "characters"}`,
-            q.maxChars && `${id ? "Maks." : "Max."} ${q.maxChars} ${id ? "karakter" : "characters"}`
-          ].filter(Boolean).join(" · ");
-          if (hint) inputHtml += `<div style="font-size:12px;opacity:.7;margin-top:4px">${hint}</div>`;
-        }
         break;
       case "phone": {
         const prefix = q.phonePrefix || "+62";
@@ -3025,6 +3305,236 @@ function renderForm(form) {
     }
   });
 
+  // ── Replay the saved draft (if any) onto the freshly-built fields ──────────
+  // We replay real clicks / input events through the exact same handlers bound
+  // above rather than poking internal state directly, so every type's own
+  // closures (selected sets, quantity maps, etc.) stay perfectly in sync.
+  (function restoreDraftIfAny() {
+    if (!_savedDraft) return;
+    const savedAnswers = _savedDraft.answers || {};
+    const savedQty     = _savedDraft.quantityMap || {};
+    const savedFields  = _savedDraft.fields || {};
+
+    questions.forEach(q => {
+      const block = card.querySelector(`.q-block[data-qid="${CSS.escape(String(q.id))}"]`);
+      if (!block) return;
+      const fstate = savedFields[q.id];
+      switch (q.type) {
+        case "checkbox": {
+          if (!fstate) break;
+          (fstate.sel || []).forEach(val => {
+            const opt = block.querySelector(`.check-opt[data-val="${CSS.escape(val)}"]`);
+            if (opt && !opt.classList.contains("checked")) opt.click();
+            const qty = savedQty[q.id] && savedQty[q.id][val];
+            const qtyInp = opt && opt.querySelector(".opt-qty-val");
+            if (qty != null && qtyInp) {
+              qtyInp.value = qty;
+              qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
+              qtyInp.dispatchEvent(new Event("blur", { bubbles: true }));
+            }
+          });
+          if (fstate.other) {
+            const otherOpt = block.querySelector('.check-opt[data-val="__other__"]');
+            if (otherOpt && !otherOpt.classList.contains("checked")) otherOpt.click();
+            const otherInp = block.querySelector('[id$="-other"]');
+            if (otherInp) { otherInp.value = fstate.other; otherInp.dispatchEvent(new Event("input", { bubbles: true })); }
+          }
+          break;
+        }
+        case "choice": {
+          if (!fstate || !fstate.val) break;
+          if (fstate.val === "__other__") {
+            const oOpt = block.querySelector('.choice-opt[data-val="__other__"]');
+            if (oOpt) oOpt.click();
+            const oInp = block.querySelector('[id$="-other"]');
+            if (oInp && fstate.other) { oInp.value = fstate.other; oInp.dispatchEvent(new Event("input", { bubbles: true })); }
+          } else {
+            const cOpt = block.querySelector(`.choice-opt[data-val="${CSS.escape(fstate.val)}"]`);
+            if (cOpt) {
+              cOpt.click();
+              const qty2 = savedQty[q.id] && savedQty[q.id][fstate.val];
+              const qtyInp2 = cOpt.querySelector(".opt-qty-val");
+              if (qty2 != null && qtyInp2) {
+                qtyInp2.value = qty2;
+                qtyInp2.dispatchEvent(new Event("input", { bubbles: true }));
+                qtyInp2.dispatchEvent(new Event("blur", { bubbles: true }));
+              }
+            }
+          }
+          break;
+        }
+        case "multiselect": {
+          if (!fstate) break;
+          (fstate.sel || []).forEach(val => {
+            const opt = block.querySelector(`.ms-opt[data-val="${CSS.escape(val)}"]`);
+            if (opt && !opt.classList.contains("selected")) opt.click();
+            const qty = savedQty[q.id] && savedQty[q.id][val];
+            const qtyInp = opt && opt.querySelector(".opt-qty-val");
+            if (qty != null && qtyInp) {
+              qtyInp.value = qty;
+              qtyInp.dispatchEvent(new Event("input", { bubbles: true }));
+              qtyInp.dispatchEvent(new Event("blur", { bubbles: true }));
+            }
+          });
+          break;
+        }
+        case "rating": {
+          if (!fstate || !fstate.val) break;
+          const star = block.querySelector(`.star-opt[data-val="${fstate.val}"]`);
+          if (star) star.click();
+          break;
+        }
+        case "toggle": {
+          if (!fstate) break;
+          const track = block.querySelector(".toggle-track");
+          const curOn = !!(track && track.classList.contains("on"));
+          if (track && !!fstate.on !== curOn) track.click();
+          break;
+        }
+        case "likert": {
+          if (!fstate) break;
+          Object.keys(fstate).forEach(ri => {
+            const radio = block.querySelector(`.likert-radio[data-row="${ri}"][data-val="${fstate[ri]}"]`);
+            if (radio) { radio.checked = true; radio.dispatchEvent(new Event("change", { bubbles: true })); }
+          });
+          break;
+        }
+        case "matrix": {
+          if (!fstate) break;
+          fstate.forEach(key => {
+            const [ri, ci] = key.split(",");
+            const cell = block.querySelector(`.matrix-cell[data-row="${ri}"][data-col="${ci}"]`);
+            if (cell) cell.click();
+          });
+          break;
+        }
+        case "data_table": {
+          if (!fstate) break;
+          Object.keys(fstate).forEach(key => {
+            const [ri, ci] = key.split(",");
+            const inp = block.querySelector(`.dt-user-input[data-ri="${ri}"][data-ci="${ci}"]`);
+            if (inp) { inp.value = fstate[key]; inp.dispatchEvent(new Event("input", { bubbles: true })); }
+          });
+          break;
+        }
+        case "multi_input": {
+          if (!fstate) break;
+          Object.keys(fstate).forEach(fi => {
+            const inp = block.querySelector(`[data-fi="${fi}"]`);
+            if (inp) { inp.value = fstate[fi]; inp.dispatchEvent(new Event("input", { bubbles: true })); }
+          });
+          break;
+        }
+        case "ranking": {
+          if (!fstate || !Array.isArray(fstate) || !fstate.length) break;
+          const rkList = block.querySelector(`#rk-${q.id}`);
+          if (rkList) {
+            fstate.forEach(label => {
+              const item = Array.from(rkList.querySelectorAll(".rank-item"))
+                .find(it => it.querySelector(".rank-text")?.textContent === label);
+              if (item) rkList.appendChild(item);
+            });
+            rkList.querySelectorAll(".rank-item").forEach((item, i) => {
+              const numEl = item.querySelector(".rank-num");
+              if (numEl) numEl.textContent = i + 1;
+            });
+            answers[q.id] = fstate.map((o, i) => `${i + 1}.${o}`).join(", ");
+          }
+          break;
+        }
+        case "emoji_rating": {
+          if (!fstate || !fstate.val) break;
+          const ebtn = block.querySelector(`.emoji-btn[data-val="${fstate.val}"]`);
+          if (ebtn) ebtn.click();
+          break;
+        }
+        case "nps_score": {
+          if (!fstate || fstate.val === "" || fstate.val == null) break;
+          const nbtn = block.querySelector(`.nps-btn[data-val="${fstate.val}"]`);
+          if (nbtn) nbtn.click();
+          break;
+        }
+        case "slider": {
+          if (!fstate || fstate.val === "") break;
+          const sl = block.querySelector(`#q-${q.id}`);
+          if (sl) { sl.value = fstate.val; sl.dispatchEvent(new Event("input", { bubbles: true })); }
+          break;
+        }
+        case "color": {
+          if (!fstate || !fstate.val) break;
+          const colEl = block.querySelector(`#q-${q.id}`);
+          if (colEl) { colEl.value = fstate.val; colEl.dispatchEvent(new Event("input", { bubbles: true })); }
+          break;
+        }
+        case "password": {
+          if (!fstate) break;
+          const pwEl = block.querySelector(`#q-${q.id}`);
+          if (pwEl) { pwEl.value = fstate.val || ""; pwEl.dispatchEvent(new Event("input", { bubbles: true })); }
+          break;
+        }
+        case "dropdown": {
+          if (!fstate || !fstate.val) break;
+          const ddSel = block.querySelector(`select#q-${q.id}`);
+          if (ddSel) { ddSel.value = fstate.val; ddSel.dispatchEvent(new Event("change", { bubbles: true })); }
+          else {
+            const optDiv = block.querySelector(`.dropdown-option[data-val="${CSS.escape(fstate.val)}"]`);
+            if (optDiv) optDiv.click();
+          }
+          break;
+        }
+        case "phone": {
+          if (!fstate) break;
+          const phPre = block.querySelector(`#q-${q.id}-prefix`);
+          if (phPre && fstate.prefix) { phPre.value = fstate.prefix; phPre.dispatchEvent(new Event("change", { bubbles: true })); }
+          const phEl = block.querySelector(`#q-${q.id}`);
+          if (phEl && fstate.val) { phEl.value = fstate.val; phEl.dispatchEvent(new Event("input", { bubbles: true })); }
+          break;
+        }
+        case "file_upload": {
+          // Browsers never let scripts repopulate a file <input>'s selected
+          // file after a reload (security restriction) — the actual bytes
+          // are gone, so we can only tell the respondent to re-attach it.
+          if (fstate && fstate.hadFile) {
+            const nameDiv = block.querySelector(`#fun-${q.id}`);
+            if (nameDiv) {
+              nameDiv.textContent = "⚠️ Your file was cleared by the page reload — please re-attach it.";
+              nameDiv.style.color = "var(--red, #ef4444)";
+              nameDiv.style.display = "";
+            }
+            answers[q.id] = "";
+          }
+          break;
+        }
+        case "map": {
+          // Handled inside the map's own init callback below (needs the
+          // Leaflet map instance, which initializes asynchronously).
+          break;
+        }
+        default: {
+          if (!fstate || fstate.val == null) break;
+          const genEl = block.querySelector(`#q-${q.id}`);
+          if (genEl && "value" in genEl) { genEl.value = fstate.val; genEl.dispatchEvent(new Event("input", { bubbles: true })); }
+          break;
+        }
+      }
+    });
+
+    // Fields whose final answer can't be fully reconstructed from the visible
+    // DOM alone — fall back to the raw saved value directly.
+    Object.keys(savedAnswers).forEach(qid => {
+      if (qid === "__qty__") return;
+      if (!(qid in answers) || answers[qid] === "" || answers[qid] == null) {
+        answers[qid] = savedAnswers[qid];
+      }
+    });
+    Object.keys(savedQty).forEach(qid => {
+      quantityMap[qid] = Object.assign({}, savedQty[qid], quantityMap[qid] || {});
+    });
+
+    updateCalcFields();
+    updatePaymentFields();
+  })();
+
   // ── Multi-page navigation setup ──────────────────────────────
   const target = settings.target || "wa";
 
@@ -3132,6 +3642,7 @@ function renderForm(form) {
       pageBlocks.forEach(el => { el.style.display = pi === pg ? "" : "none"; });
     });
     currentPage = pg;
+    window.__wfCurrentPage = pg; // expose globally for saveDraftToLocalStorage()
     navDiv.innerHTML = buildNavHtml(pg);
     navDiv.querySelector("#nav-prev")?.addEventListener("click", () => {
       window.scrollTo({top: 0, behavior: "smooth"});
@@ -3174,46 +3685,6 @@ function renderForm(form) {
     branding.innerHTML = '<strong>This form was created using <a href="https://wateform.my.id" target="_blank" rel="noopener" translate="no" style="color:#2bbda4;text-decoration:underline">WateForm</a></strong>';
     root.appendChild(branding);
   }
-
-  // ── Long text min/max words & characters ────────────────────
-  function checkLength(q, block, errEl) {
-    if (!errEl) return true;
-    if (errEl.dataset.original === undefined) errEl.dataset.original = errEl.innerHTML;
-    errEl.innerHTML = errEl.dataset.original;
-    if (q.type !== "long" && q.type !== "paragraph") return true;
-    const text = (block.querySelector(`#q-${q.id}`)?.value || "").trim();
-    if (!text) return true; // empty is handled by "Required"
-    const words = text.split(/\s+/).length;
-    const chars = Array.from(text).length;
-    const id = settings.language === "id";
-    let msg = "";
-    if (q.minWords && words < q.minWords) msg = id ? `Minimal ${q.minWords} kata (sekarang ${words})` : `At least ${q.minWords} words (now ${words})`;
-    else if (q.maxWords && words > q.maxWords) msg = id ? `Maksimal ${q.maxWords} kata (sekarang ${words})` : `At most ${q.maxWords} words (now ${words})`;
-    else if (q.minChars && chars < q.minChars) msg = id ? `Minimal ${q.minChars} karakter (sekarang ${chars})` : `At least ${q.minChars} characters (now ${chars})`;
-    else if (q.maxChars && chars > q.maxChars) msg = id ? `Maksimal ${q.maxChars} karakter (sekarang ${chars})` : `At most ${q.maxChars} characters (now ${chars})`;
-    if (!msg) return true;
-    errEl.textContent = msg;
-    errEl.style.display = "";
-    return false;
-  }
-
-  // Block QRIS until every long text meets its word/character limits
-  window.lengthsOk = function () {
-    const bad = [];
-    questions.forEach(q => {
-      if (q.type !== "long" && q.type !== "paragraph") return;
-      const block = card.querySelector(`#q-${q.id}`)?.closest(".q-block");
-      const errEl = block?.querySelector(".q-err");
-      if (!block || !errEl) return;
-      if (checkLength(q, block, errEl)) errEl.style.display = "none";
-      else bad.push({ q, block, msg: errEl.textContent });
-    });
-    if (!bad.length) return true;
-    alert((settings.language === "id" ? "Lengkapi dulu sebelum membayar:" : "Please fix these before paying:") + "\n\n" +
-      bad.map(b => `- ${b.q.title || b.q.label || "Long text"}: ${b.msg}`).join("\n"));
-    bad[0].block.scrollIntoView({ behavior: "smooth", block: "center" });
-    return false;
-  };
 
   // ── Validate a single page (for Next button) ────────────────
   function validatePage(pg) {
@@ -3260,7 +3731,6 @@ function renderForm(form) {
       } else {
         if (errEl) errEl.style.display = "none";
       }
-      if (block && !checkLength(q, block, errEl)) valid = false;
     });
     if (!valid) {
       // Scroll to first error on this page
@@ -3320,7 +3790,6 @@ function renderForm(form) {
           if (area) area.style.borderColor = "";
         }
       }
-      if (block && !checkLength(q, block, errEl)) valid = false;
     });
     return valid;
   }
@@ -3460,6 +3929,10 @@ function renderForm(form) {
       }
     }
     showSuccess(settings, targetOverride);
+    // The form was submitted successfully — only now do we clear the saved
+    // draft, so the respondent's filled-in data and payment survive any
+    // number of reloads up until this point, but never linger after.
+    clearDraftFromLocalStorage();
     // Re-enable submit only if no unpaid payment fields remain
     updateSubmitBtnState();
     submitting = false;
@@ -3527,19 +4000,25 @@ function renderForm(form) {
           return;
         }
 
-        if (!window.lengthsOk()) return;
-
         openQrisModal(q.id);
       });
     }
   });
 
-  // Initialize: show first page
-  showPage(0);
+  // Initialize: show the page the respondent was on before a reload, if any
+  const _restorePage = (_savedDraft && typeof _savedDraft.page === "number")
+    ? Math.max(0, Math.min(_savedDraft.page, totalPages - 1))
+    : 0;
+  showPage(_restorePage);
 
   // Initial payment field state
   updatePaymentFields();
   updateSubmitBtnState();
+
+  // If a QRIS payment was still pending when the page reloaded (e.g. the
+  // respondent was away in their payment app), keep checking its status in
+  // the background so a completed payment doesn't look "lost".
+  resumeQrisPollingOnLoad();
 }
 
 // ── Main: fetch form ──────────────────────────────────────────

@@ -923,6 +923,22 @@ var paymentTotals = {};
 // respondent fills the form, and restore it on load. The draft is only cleared
 // once the respondent actually submits the form.
 var DRAFT_SCHEMA_VERSION = 1;
+// Auto-reset: a draft that was not submitted and had no content change for 48h is discarded.
+var DRAFT_TTL_MS = 48 * 60 * 60 * 1000;
+function hashStr(str) {
+  var h = 5381;
+  for (var i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return String(h);
+}
+function draftHasPaid(d) {
+  var ps = d && d.paymentState;
+  return !!ps && Object.keys(ps).some(function (k) { return ps[k] && ps[k].paid; });
+}
+// Paid drafts are never auto-discarded: the respondent has already paid and must still be able to submit.
+function draftIsExpired(d) {
+  var t = (d && (d.changedAt || d.savedAt)) || 0;
+  return t > 0 && (Date.now() - t) > DRAFT_TTL_MS && !draftHasPaid(d);
+}
 var _draftSaveTimer = null;
 
 function getDraftStorageKey() {
@@ -1081,6 +1097,18 @@ function saveDraftToLocalStorage() {
       paymentTotals: paymentTotals,
       fields: collectRawFieldState(),
     };
+    // `changedAt` only moves when the content really changes (clicks, tab switches or
+    // page navigation alone do not count), so the 48h timer measures real inactivity.
+    var sigSrc = JSON.stringify({ a: draft.answers, q: draft.quantityMap, f: draft.fields, t: draft.paymentTotals,
+      p: Object.keys(paymentState).map(function (k) { var x = paymentState[k] || {}; return [k, x.paid, x.refNo, x.amount]; }) });
+    draft.sig = hashStr(sigSrc);
+    var prevRaw = null, prev = null;
+    try { prevRaw = localStorage.getItem(getDraftStorageKey()); prev = prevRaw ? JSON.parse(prevRaw) : null; } catch (_) {}
+    if (prev && prev.v === DRAFT_SCHEMA_VERSION && prev.sig === draft.sig && prev.changedAt) {
+      draft.changedAt = prev.changedAt;
+    } else {
+      draft.changedAt = Date.now();
+    }
     localStorage.setItem(getDraftStorageKey(), JSON.stringify(draft));
   } catch (_) { /* storage full / blocked in this browser — never fatal, we just lose autosave */ }
 }
@@ -1097,6 +1125,7 @@ function loadDraftFromLocalStorage() {
     if (!raw) return null;
     var parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== DRAFT_SCHEMA_VERSION) return null;
+    if (draftIsExpired(parsed)) { localStorage.removeItem(getDraftStorageKey()); return null; }
     return parsed;
   } catch (_) { return null; }
 }
@@ -1118,7 +1147,23 @@ function clearDraftFromLocalStorage() {
 // other reason) — covers the split second before our debounce timer fires.
 document.addEventListener("visibilitychange", function () {
   if (document.visibilityState === "hidden") saveDraftToLocalStorage();
+  else checkDraftExpiry();
 });
+
+// A tab can stay open for days: re-check the 48h inactivity rule periodically.
+// On expiry the saved draft is wiped and the page reloads as a blank form.
+function checkDraftExpiry() {
+  if (_draftSubmitted) return;
+  try {
+    var raw = localStorage.getItem(getDraftStorageKey());
+    if (!raw) return;
+    var d = JSON.parse(raw);
+    if (!d || d.v !== DRAFT_SCHEMA_VERSION || !draftIsExpired(d)) return;
+    clearDraftFromLocalStorage(); // also blocks any further autosave
+    window.location.reload();
+  } catch (_) {}
+}
+setInterval(checkDraftExpiry, 5 * 60 * 1000);
 
 // ── Resume checking a QRIS payment that was already in flight before a reload ──
 async function checkFormPaymentStatusOnce(refNo) {

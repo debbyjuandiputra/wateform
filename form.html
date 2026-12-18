@@ -174,6 +174,12 @@ body { min-height: 100vh; display: flex; flex-direction: column; overflow-x: hid
 /* Form lock after payment */
 .q-block.form-field-locked { position:relative; pointer-events:none; user-select:none; opacity:0.72; }
 .q-block.form-field-locked::after { content:""; position:absolute; inset:0; border-radius:inherit; cursor:not-allowed; z-index:10; }
+.map-suggest{position:absolute;left:0;right:0;top:100%;z-index:1100;margin-top:2px;background:var(--bg-raised);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 8px 24px rgba(0,0,0,.14);max-height:260px;overflow-y:auto;list-style:none;padding:4px;margin-left:0;display:none}
+.map-suggest.open{display:block}
+.map-suggest li{padding:8px 10px;border-radius:6px;cursor:pointer;color:var(--text)}
+.map-suggest li .ms-name{font-size:13px;font-weight:600;line-height:1.3}
+.map-suggest li .ms-sub{font-size:11px;color:var(--text-muted);line-height:1.3;margin-top:1px}
+.map-suggest li.active,.map-suggest li:hover{background:rgba(43,189,164,.14)}
 .form-locked-notice { display:flex; align-items:center; gap:8px; background:var(--bg-mid); border:1px solid #16a34a44; border-radius:10px; padding:10px 14px; margin-bottom:4px; font-size:12.5px; color:#16a34a; font-weight:500; }
 .form-locked-notice svg { flex-shrink:0; }
 .payment-status-paid { font-size:13px; color:#16a34a; font-weight:600; text-align:center; margin-top:8px; display:flex; align-items:center; justify-content:center; gap:6px; }
@@ -1382,6 +1388,9 @@ function lockFormForPayment() {
       block.classList.remove("form-field-locked");
     }
   });
+  if (window.__wfMaps) {
+    Object.keys(window.__wfMaps).forEach(function(k) { window.__wfMaps[k].setLocked(anyPaid); });
+  }
 }
 
 // ── QRIS Rate Limiter (15s cooldown, persists across refresh via localStorage) ──
@@ -2094,6 +2103,8 @@ function renderForm(form) {
     if (q.type === "map") {
       const mBlock = document.createElement("div");
       mBlock.className = "q-block";
+      mBlock.dataset.qid  = q.id;
+      mBlock.dataset.qtype = q.type;
       const mapId = "map-" + q.id;
       const mapData = { lat: q.mapLat, lng: q.mapLng };
       mBlock.innerHTML = `
@@ -2109,8 +2120,11 @@ function renderForm(form) {
           </button>` : ""}
         </div>
         ${q.mapShowAddress !== false ? `
-        <input type="text" id="${mapId}-addr" placeholder="Address…"
-          style="width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-raised);color:var(--text);font-size:14px;outline:none;font-family:inherit;box-sizing:border-box;margin-bottom:4px">` : ""}
+        <div style="position:relative;margin-bottom:4px">
+          <input type="text" id="${mapId}-addr" placeholder="Search a place or address…" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="${mapId}-sug"
+            style="width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-raised);color:var(--text);font-size:14px;outline:none;font-family:inherit;box-sizing:border-box">
+          <ul id="${mapId}-sug" class="map-suggest" role="listbox"></ul>
+        </div>` : ""}
         <div style="font-size:11px;color:var(--text-muted)" id="${mapId}-coords"></div>
         <div class="q-err" style="font-size:12px;color:var(--red);display:none">Please pick a location on the map.</div>`;
       card.appendChild(mBlock);
@@ -2128,6 +2142,7 @@ function renderForm(form) {
         }).addTo(map);
 
         let marker = null;
+        let mapLocked = false; // true after payment is completed
         function setPin(lat, lng) {
           if (marker) map.removeLayer(marker);
           marker = L.marker([lat, lng]).addTo(map);
@@ -2149,6 +2164,7 @@ function renderForm(form) {
         }
 
         map.on("click", e => {
+          if (mapLocked) return;
           setPin(e.latlng.lat, e.latlng.lng);
           // Reverse geocode
           fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${e.latlng.lat}&lon=${e.latlng.lng}`)
@@ -2162,26 +2178,107 @@ function renderForm(form) {
 
         const addrEl = document.getElementById(mapId + "-addr");
         if (addrEl) {
+          // Search-as-you-type via Photon (Nominatim's public server forbids client-side autocomplete)
+          const listEl = document.getElementById(mapId + "-sug");
+          let sugItems = [], activeIdx = -1, debounceT = null, abortC = null;
+
+          const closeSug = () => {
+            listEl.classList.remove("open"); listEl.innerHTML = "";
+            sugItems = []; activeIdx = -1; addrEl.setAttribute("aria-expanded", "false");
+          };
+          const renderSug = () => {
+            listEl.innerHTML = sugItems.map((it, i) =>
+              `<li role="option" data-i="${i}" class="${i === activeIdx ? "active" : ""}">` +
+              `<div class="ms-name">${esc(it.name)}</div>` +
+              (it.sub ? `<div class="ms-sub">${esc(it.sub)}</div>` : "") + `</li>`).join("");
+            const open = sugItems.length > 0;
+            listEl.classList.toggle("open", open);
+            addrEl.setAttribute("aria-expanded", open ? "true" : "false");
+          };
+          const pick = (i) => {
+            const it = sugItems[i];
+            if (!it || mapLocked) return;
+            map.setView([it.lat, it.lng], Math.max(zoom, 16));
+            setPin(it.lat, it.lng);
+            addrEl.value = it.full;
+            if (answers[q.id]) answers[q.id].address = it.full;
+            closeSug();
+          };
+          const search = async (text) => {
+            if (abortC) abortC.abort();
+            abortC = new AbortController();
+            const c = map.getCenter();
+            try {
+              const r = await fetch(
+                "https://photon.komoot.io/api/?limit=6&q=" + encodeURIComponent(text) +
+                "&lat=" + c.lat.toFixed(5) + "&lon=" + c.lng.toFixed(5),
+                { signal: abortC.signal });
+              if (!r.ok) throw new Error("search " + r.status);
+              const d = await r.json();
+              const seen = new Set();
+              sugItems = (d.features || []).map(f => {
+                const p = f.properties || {};
+                const [lng, lat] = f.geometry.coordinates;
+                const street = [p.street, p.housenumber].filter(Boolean).join(" ");
+                const parts = [p.name, street, p.district, p.city || p.county, p.state, p.country].filter(Boolean);
+                const uniq = parts.filter((x, i) => parts.indexOf(x) === i);
+                const name = uniq[0] || "";
+                return { lat, lng, name, sub: uniq.slice(1).join(", "), full: uniq.join(", ") };
+              }).filter(it => {
+                if (!it.name || seen.has(it.full)) return false;
+                seen.add(it.full); return true;
+              });
+              activeIdx = -1;
+              renderSug();
+            } catch (err) {
+              if (err.name !== "AbortError") closeSug();
+            }
+          };
+
+          addrEl.addEventListener("input", () => {
+            if (mapLocked) return;
+            clearTimeout(debounceT);
+            const text = addrEl.value.trim();
+            if (text.length < 3) { if (abortC) abortC.abort(); closeSug(); return; }
+            debounceT = setTimeout(() => search(text), 350);
+          });
+          addrEl.addEventListener("keydown", (e) => {
+            if (mapLocked) return;
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              if (!sugItems.length) return;
+              e.preventDefault();
+              const n = sugItems.length;
+              activeIdx = e.key === "ArrowDown" ? (activeIdx + 1) % n : (activeIdx - 1 + n) % n;
+              renderSug();
+              const li = listEl.querySelector("li.active");
+              if (li) li.scrollIntoView({ block: "nearest" });
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              clearTimeout(debounceT);
+              if (sugItems.length) pick(activeIdx >= 0 ? activeIdx : 0);
+              else if (addrEl.value.trim().length >= 3) search(addrEl.value.trim()).then(() => pick(0));
+            } else if (e.key === "Escape") {
+              closeSug();
+            }
+          });
+          addrEl.addEventListener("blur", () => setTimeout(closeSug, 150));
+          // mousedown (not click) so the input doesn't lose focus before the pick registers
+          listEl.addEventListener("mousedown", (e) => {
+            const li = e.target.closest("li[data-i]");
+            if (!li) return;
+            e.preventDefault();
+            pick(parseInt(li.dataset.i, 10));
+          });
+          // Manual edit of the text keeps the pin, just updates the saved address
           addrEl.addEventListener("change", () => {
             if (answers[q.id]) answers[q.id].address = addrEl.value;
-            // Forward geocode
-            fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(addrEl.value)}&limit=1`)
-              .then(r => r.json()).then(d => {
-                if (d[0]) {
-                  const lat = parseFloat(d[0].lat), lng = parseFloat(d[0].lon);
-                  map.setView([lat, lng], zoom);
-                  setPin(lat, lng);
-                  addrEl.value = d[0].display_name || addrEl.value;
-                  if (answers[q.id]) answers[q.id].address = addrEl.value;
-                }
-              }).catch(() => {});
           });
         }
 
         const gpsBtn = document.getElementById(mapId + "-gps");
         if (gpsBtn) {
           gpsBtn.addEventListener("click", () => {
-            if (!navigator.geolocation) return;
+            if (mapLocked || !navigator.geolocation) return;
             gpsBtn.textContent = "Locating…"; gpsBtn.disabled = true;
             navigator.geolocation.getCurrentPosition(pos => {
               const lat = pos.coords.latitude, lng = pos.coords.longitude;
@@ -2199,6 +2296,26 @@ function renderForm(form) {
             }, () => { gpsBtn.innerHTML = 'GPS error'; setTimeout(()=>{ gpsBtn.innerHTML = '<svg viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'currentColor\' stroke-width=\'2\' width=\'14\' height=\'14\'><circle cx=\'12\' cy=\'12\' r=\'3\'/><path d=\'M12 1v4M12 19v4M1 12h4M19 12h4\'/></svg> Use my location'; gpsBtn.disabled = false; },2000); });
           });
         }
+
+        // ── Lock the map once payment is done (no drag / zoom / pin / search / GPS) ──
+        function setMapLocked(locked) {
+          mapLocked = locked;
+          ["dragging", "touchZoom", "doubleClickZoom", "scrollWheelZoom", "boxZoom", "keyboard"].forEach(h => {
+            if (map[h]) { locked ? map[h].disable() : map[h].enable(); }
+          });
+          if (map.zoomControl && map.zoomControl.getContainer) {
+            map.zoomControl.getContainer().style.display = locked ? "none" : "";
+          }
+          if (addrEl) {
+            addrEl.disabled = locked;
+            const sl = document.getElementById(mapId + "-sug");
+            if (sl) { sl.classList.remove("open"); sl.innerHTML = ""; }
+          }
+          if (gpsBtn) gpsBtn.disabled = locked;
+        }
+        window.__wfMaps = window.__wfMaps || {};
+        window.__wfMaps[q.id] = { setLocked: setMapLocked };
+        setMapLocked(questions.some(pq => pq.type === "payment" && paymentState[pq.id] && paymentState[pq.id].paid));
       }, 100);
       return;
     }

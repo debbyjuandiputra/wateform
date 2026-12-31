@@ -636,6 +636,19 @@ select { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmln
 
 .ham-menu { min-width: 210px; right: 0; }
 
+/* bintik merah notifikasi */
+.ham-btn { position: relative; }
+.ham-btn span.notif-dot {
+  position: absolute; top: 3px; right: 3px; width: 8px; height: 8px;
+  border-radius: 50%; background: var(--red);
+}
+#ham-notification .notif-dot {
+  margin-left: auto; width: 8px; height: 8px; border-radius: 50%; background: var(--red);
+}
+.ham-btn span.notif-dot[hidden], #ham-notification .notif-dot[hidden] { display: none; }
+.notif-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.notif-item p { margin: 2px 0 0; font-size: 13px; color: var(--text-soft); }
+
 /* storage progress bar inside menu */
 .ham-storage-bar-wrap { display: flex; align-items: center; }
 .ham-storage-bar {

@@ -205,6 +205,17 @@ body { min-height: 100vh; display: flex; flex-direction: column; overflow-x: hid
 .qris-checking { font-size:12px; color:var(--text-muted); display:flex; align-items:center; justify-content:center; gap:6px; }
 .qris-close-btn { margin-top:10px; font-size:13px; color:var(--text-muted); background:none; border:none; cursor:pointer; text-decoration:underline; }
 
+/* "To Link" insecure-link confirmation */
+.wf-confirm-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:9999; display:flex; align-items:center; justify-content:center; padding:20px; }
+.wf-confirm-box { background:var(--bg); border-radius:16px; padding:22px; max-width:380px; width:100%; box-shadow:0 20px 60px rgba(0,0,0,.3); }
+.wf-confirm-text { font-size:14px; color:var(--text); line-height:1.55; margin:0 0 18px; }
+.wf-confirm-link { font-weight:700; word-break:break-all; }
+.wf-confirm-btns { display:flex; gap:10px; }
+.wf-confirm-btn { flex:1; padding:10px 14px; border-radius:8px; font-size:13.5px; font-weight:600; cursor:pointer; font-family:inherit; border:1.5px solid var(--border); background:var(--bg-mid); color:var(--text); }
+.wf-confirm-btn:hover { background:var(--bg-raised); }
+.wf-confirm-btn-primary { border-color:var(--teal,#2bbda4); background:var(--teal,#2bbda4); color:#fff; }
+.wf-confirm-btn-primary:hover { background:var(--teal-deep,#1a9a87); }
+
 /* ── Page navigation ──────────────────────────────────────── */
 .form-nav { margin-top: 8px; display: flex; flex-direction: column; gap: 12px; }
 .page-progress {
@@ -732,7 +743,7 @@ function showError(msg) {
 
 function showSuccess(settings, targetOverride) {
   const target = targetOverride || settings.target || "wa";
-  const isJust = target === "just";
+  const isJust = target === "just" || target === "link";
   root.className = "state-screen";
   root.innerHTML = `
     <div class="state-box">
@@ -746,6 +757,41 @@ function showSuccess(settings, targetOverride) {
 
 function esc(s) {
   return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+// ── "To Link" insecure (http://) destination confirmation ─────
+function truncateUrlForDisplay(url, max) {
+  max = max || 70;
+  const s = String(url || "");
+  if (s.length <= max) return s;
+  return s.slice(0, max) + "...";
+}
+
+// Shows a confirm dialog when the form owner's "To Link" destination uses
+// plain http:// (not https://). Resolves true if the respondent chooses to
+// continue, false if they cancel.
+function confirmInsecureLink(url) {
+  return new Promise(function (resolve) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "wf-confirm-backdrop";
+    const displayUrl = esc(truncateUrlForDisplay(url));
+    backdrop.innerHTML =
+      '<div class="wf-confirm-box">' +
+        '<p class="wf-confirm-text">You are about to visit <span class="wf-confirm-link">' + displayUrl + '</span><br><br><span translate="no">WateForm</span> does not support this link. Are you sure?</p>' +
+        '<div class="wf-confirm-btns">' +
+          '<button type="button" class="wf-confirm-btn" id="wf-confirm-cancel">Cancel</button>' +
+          '<button type="button" class="wf-confirm-btn wf-confirm-btn-primary" id="wf-confirm-ok">Continue</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(backdrop);
+    function cleanup(result) {
+      backdrop.remove();
+      resolve(result);
+    }
+    backdrop.querySelector("#wf-confirm-cancel").addEventListener("click", function () { cleanup(false); });
+    backdrop.querySelector("#wf-confirm-ok").addEventListener("click", function () { cleanup(true); });
+    backdrop.addEventListener("click", function (e) { if (e.target === backdrop) cleanup(false); });
+  });
 }
 // ── Calculation helpers ───────────────────────────────────────
 function normOpt(o) {
@@ -4057,7 +4103,7 @@ function renderForm(form) {
 
   // Build the submit buttons HTML
   const submitBtnsHtml = (() => {
-    if (target === "just") {
+    if (target === "just" || target === "link") {
       const submitLabel = settings.submitLabel ? esc(settings.submitLabel) : 'Submit <span translate="no">WateForm</span>';
       return `<button class="btn-submit" id="submit-btn">${submitLabel}</button>`;
     } else if (target === "both") {
@@ -4152,6 +4198,8 @@ function renderForm(form) {
     });
     if (target === "just") {
       navDiv.querySelector("#submit-btn")?.addEventListener("click", () => doSubmit("just"));
+    } else if (target === "link") {
+      navDiv.querySelector("#submit-btn")?.addEventListener("click", () => doSubmit("link"));
     } else if (target === "both") {
       navDiv.querySelector("#submit-btn-wa")?.addEventListener("click", () => doSubmit("wa"));
       navDiv.querySelector("#submit-btn-tg")?.addEventListener("click", () => doSubmit("tg"));
@@ -4306,7 +4354,10 @@ function renderForm(form) {
     // We'll set its URL after the async work is done.
     // For "just submit" mode, skip opening any external window.
     const _isJust = (targetOverride || target) === "just";
-    const _msgWindow = _isJust ? null : window.open("", "_blank");
+    // For "To Link" mode, we redirect the current tab to the owner's destination
+    // link instead of opening a WhatsApp/Telegram window, so skip the popup too.
+    const _isLink = (targetOverride || target) === "link";
+    const _msgWindow = (_isJust || _isLink) ? null : window.open("", "_blank");
     const btns = [
       document.getElementById("submit-btn-wa"),
       document.getElementById("submit-btn-wa2"),
@@ -4416,7 +4467,6 @@ function renderForm(form) {
         }
       }
 
-
       // ── PATCH answers dengan link file final menggunakan service-role via RPC ──
       if (!respErr && fileQuestions.length > 0) {
         const { error: updErr } = await sb.rpc("update_response_answers", {
@@ -4431,7 +4481,17 @@ function renderForm(form) {
     }
 
     // For "just submit": skip WA/TG redirect entirely — response is already saved above.
-    if (!_isJust) {
+    if (_isLink) {
+      // "To Link": redirect the respondent's current tab to the owner's destination
+      // link instead of opening WhatsApp/Telegram. If the link is plain http:// (not
+      // https://), ask the respondent to confirm before leaving the form.
+      const linkUrl = (settings.linkUrl || "").trim();
+      if (linkUrl) {
+        const isInsecure = /^http:\/\//i.test(linkUrl);
+        const proceed = isInsecure ? await confirmInsecureLink(linkUrl) : true;
+        if (proceed) window.location.href = linkUrl;
+      }
+    } else if (!_isJust) {
       // Now point the pre-opened window to the real link.
       // Using location.href on the pre-opened window avoids the popup-blocker
       // issue on mobile (Chrome/Safari Android) that fires when window.open()

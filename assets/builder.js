@@ -2713,6 +2713,15 @@ function getSubmitPlaceholder(target) {
   return "Send WateForm to WhatsApp";
 }
 
+// ── "To Link" destination URL validator ───────────────────────
+// Must start with http:// or https:// and contain a dot (domain) after the scheme.
+function isValidWateFormLink(url) {
+  const val = (url || "").trim();
+  if (!/^https?:\/\//i.test(val)) return false;
+  const afterScheme = val.replace(/^https?:\/\//i, "");
+  return afterScheme.includes(".") && afterScheme.length > 1;
+}
+
 // ── Settings panel ────────────────────────────────────────────
 function renderSettingsPanel() {
   const s = settings;
@@ -2779,8 +2788,24 @@ function renderSettingsPanel() {
         <option value="both" ${s.target==="both"?"selected":""}>WhatsApp & Telegram</option>
         <option value="wa2"  ${s.target==="wa2"?"selected":""}>Double WhatsApp</option>
         <option value="tg2"  ${s.target==="tg2"?"selected":""}>Double Telegram</option>
+        <option value="link" ${s.target==="link"?"selected":""}${!planFeatures().fieldPro?" disabled":""}>To Link${!planFeatures().fieldPro?" (Pro+)":""}</option>
       </select>
       ${s.target==="just" && !planFeatures().fieldPlus ? `<div class="hint" style="margin-top:5px;font-size:12px;color:var(--text-muted)">Upgrade to <strong>Plus</strong> or higher to use Just submit. <a href="dashboard/subscription.html" style="color:var(--teal)">View plans →</a></div>` : ""}
+      ${s.target==="link" && !planFeatures().fieldPro ? `<div class="hint" style="margin-top:5px;font-size:12px;color:var(--text-muted)">Upgrade to <strong>Pro</strong> or higher to use To Link. <a href="dashboard/subscription.html" style="color:var(--teal)">View plans →</a></div>` : ""}
+    </div>
+    <div id="s-link-wrap" style="display:none">
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:6px">
+          Destination link
+          ${!planFeatures().fieldPro ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12" style="color:var(--text-muted)"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>` : ""}
+        </label>
+        <input type="text" id="s-link-url" value="${planFeatures().fieldPro ? esc(s.linkUrl||"") : ""}"
+          placeholder="${planFeatures().fieldPro ? "https://example.com" : "Upgrade to Pro for To Link"}"
+          ${!planFeatures().fieldPro ? "disabled" : ""}
+          style="width:100%;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-mid);color:var(--text);font-size:14px${!planFeatures().fieldPro ? ";opacity:.55;cursor:not-allowed" : ""}">
+        <div id="s-link-hint" style="font-size:12px;margin-top:5px;min-height:16px;color:var(--red)"></div>
+        ${planFeatures().fieldPro ? `<div class="hint" style="margin-top:2px;font-size:12px;color:var(--text-muted)">Respondents will be redirected here right after they submit the form.</div>` : `<div class="hint" style="margin-top:5px;font-size:12px;color:var(--text-muted)">Upgrade to <strong>Pro</strong> or higher to redirect respondents to a link after submit. <a href="dashboard/subscription.html" style="color:var(--teal)">View plans →</a></div>`}
+      </div>
     </div>
     <div id="s-wa-wrap">
       <div class="field">
@@ -2881,6 +2906,12 @@ function renderSettingsPanel() {
   ["s-title","s-desc","s-slug","s-wa-number","s-tg-user","s-wa2-number","s-tg2-user"].forEach(id => {
     document.getElementById(id)?.addEventListener("input", () => saveSetting());
   });
+  // Destination link (To Link target): validate as the owner types
+  validateLinkUrlInput();
+  document.getElementById("s-link-url")?.addEventListener("input", () => {
+    validateLinkUrlInput();
+    saveSetting();
+  });
   // Public URL: strip anything that isn't a letter, digit, or a URL-safe symbol (no spaces)
   let _slugCheckTimer = null;
   document.getElementById("s-slug")?.addEventListener("input", (e) => {
@@ -2969,23 +3000,44 @@ function updateTargetVisibility() {
   const wa2Wrap = document.getElementById("s-wa2-wrap");
   const tgWrap  = document.getElementById("s-tg-wrap");
   const tg2Wrap = document.getElementById("s-tg2-wrap");
+  const linkWrap = document.getElementById("s-link-wrap");
   const waLabel = document.getElementById("s-wa-label");
   const tgLabel = document.getElementById("s-tg-label");
 
   // WA primary: shown for wa, both, wa2
-  if (waWrap)  waWrap.style.display  = (t === "tg" || t === "tg2" || t === "just") ? "none" : "block";
+  if (waWrap)  waWrap.style.display  = (t === "tg" || t === "tg2" || t === "just" || t === "link") ? "none" : "block";
   // WA secondary: shown only for wa2
   if (wa2Wrap) wa2Wrap.style.display = t === "wa2" ? "block" : "none";
   // TG primary: shown for tg, both, tg2
-  if (tgWrap)  tgWrap.style.display  = (t === "wa" || t === "wa2" || t === "just") ? "none" : "block";
+  if (tgWrap)  tgWrap.style.display  = (t === "wa" || t === "wa2" || t === "just" || t === "link") ? "none" : "block";
   // TG secondary: shown only for tg2
   if (tg2Wrap) tg2Wrap.style.display = t === "tg2" ? "block" : "none";
+  // Destination link: shown only for "link" (To Link)
+  if (linkWrap) linkWrap.style.display = t === "link" ? "block" : "none";
 
   // Update labels to distinguish WA1/WA2 or TG1/TG2 when in double mode
   if (waLabel) waLabel.textContent = t === "wa2" ? "WhatsApp number 1" : "WhatsApp number";
   if (tgLabel) tgLabel.textContent = t === "tg2" ? "Telegram username 1" : "Telegram username";
 
+  if (t === "link") validateLinkUrlInput();
   renderSubmitFields(t);
+}
+
+// ── Validate the "To Link" destination URL as the owner types ─
+function validateLinkUrlInput() {
+  const input = document.getElementById("s-link-url");
+  const hint  = document.getElementById("s-link-hint");
+  if (!input || !hint) return true;
+  const val = input.value.trim();
+  if (!val) { hint.textContent = ""; input.classList.remove("input-error"); return true; }
+  if (!isValidWateFormLink(val)) {
+    hint.textContent = "Enter a valid link starting with https:// or http://, and include a domain (e.g. https://example.com).";
+    input.classList.add("input-error");
+    return false;
+  }
+  hint.textContent = "";
+  input.classList.remove("input-error");
+  return true;
 }
 
 function renderSubmitFields(target) {
@@ -2996,7 +3048,7 @@ function renderSubmitFields(target) {
   const lockIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12" style="color:var(--text-muted)"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
   const upgradeHint = `<div class="hint" style="margin-top:5px;font-size:12px;color:var(--text-muted)">Upgrade to <strong>Plus</strong> or higher to customize the submit button. <a href="dashboard/subscription.html" style="color:var(--teal)">View plans →</a></div>`;
 
-  if (target === "just") {
+  if (target === "just" || target === "link") {
     wrap.innerHTML = `
       <div class="field">
         <label style="display:flex;align-items:center;gap:5px">${!canCustom ? lockIcon : ""}Submit button text</label>
@@ -3156,6 +3208,10 @@ async function saveSetting() {
   settings.waNumber2   = (document.getElementById("s-wa2-number")?.value || "").replace(/[^0-9]/g, "");
   settings.tgUsername  = (document.getElementById("s-tg-user")?.value || "").replace(/[^A-Za-z0-9_]/g, "");
   settings.tgUsername2 = (document.getElementById("s-tg2-user")?.value || "").replace(/[^A-Za-z0-9_]/g, "");
+  // Gate "To Link" destination URL to pro+ plan; jika plan tidak allow, paksa null
+  settings.linkUrl     = planFeatures().fieldPro
+    ? ((document.getElementById("s-link-url")?.value || "").trim() || null)
+    : null;
   settings.language    = document.getElementById("s-lang")?.value || "en";
   settings.openAt        = document.getElementById("s-open-at")?.value  || null;
   settings.closeAt       = document.getElementById("s-close-at")?.value || null;
@@ -3168,7 +3224,12 @@ async function saveSetting() {
     settings.target = "wa";
     document.getElementById("s-target").value = "wa";
   }
-  if (tgt === "just") {
+  // Gate "To Link" target to pro+ plan; fall back to "wa" if plan doesn't allow
+  if (tgt === "link" && !planFeatures().fieldPro) {
+    settings.target = "wa";
+    document.getElementById("s-target").value = "wa";
+  }
+  if (tgt === "just" || tgt === "link") {
     settings.submitLabel    = planFeatures().customSubmitButton ? (document.getElementById("s-submit-label")?.value.trim() || "") : "";
     settings.submitLabelWa  = "";
     settings.submitLabelTg  = "";
@@ -3244,6 +3305,15 @@ document.getElementById("publish-btn").addEventListener("click", async () => {
 
     if (target === "just") {
       // No WA/TG number required for Just submit — skip all WA/TG validation
+    } else if (target === "link") {
+      // To Link: require a valid destination URL instead of WA/TG validation
+      const linkVal = (settings.linkUrl || "").trim();
+      if (!isValidWateFormLink(linkVal)) {
+        toast("Enter a valid destination link (must start with https:// or http:// and include a domain)", "error");
+        document.getElementById("settings-panel").classList.add("open");
+        setTimeout(() => document.getElementById("s-link-url")?.focus(), 150);
+        return;
+      }
     } else if (target === "wa" && !waNum) {
       toast("Enter your WhatsApp number", "error");
       document.getElementById("settings-panel").classList.add("open");
@@ -3361,7 +3431,7 @@ document.getElementById("preview-btn").addEventListener("click", () => {
   const waIcon = `<svg viewBox="0 0 24 24" fill="white" width="16" height="16"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347z"/><path d="M11.997 0C5.373 0 0 5.373 0 12c0 2.122.559 4.112 1.532 5.835L.054 23.94l6.285-1.448A11.94 11.94 0 0 0 12 24c6.627 0 12-5.373 12-12S18.624 0 11.997 0zm.003 21.818a9.82 9.82 0 0 1-5.022-1.376l-.36-.214-3.733.979 1.001-3.656-.234-.376A9.82 9.82 0 0 1 2.182 12c0-5.421 4.41-9.818 9.818-9.818 5.42 0 9.818 4.397 9.818 9.818 0 5.42-4.397 9.818-9.818 9.818z"/></svg>`;
   const tgIcon = `<svg viewBox="0 0 24 24" fill="white" width="16" height="16"><path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221l-1.97 9.28c-.145.658-.537.818-1.084.508l-3-2.21-1.447 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.12L7.17 14.147l-2.95-.924c-.64-.203-.655-.64.136-.953l11.57-4.461c.537-.194 1.006.131.968.412z"/></svg>`;
   let previewBtns = "";
-  if (target === "just") {
+  if (target === "just" || target === "link") {
     previewBtns = `
       <button class="btn btn-solid" style="background:var(--teal);color:#fff;border-color:var(--teal);flex:1;min-width:160px">${s.submitLabel || 'Submit <span translate="no">WateForm</span>'}</button>`;
   } else if (target === "wa2") {

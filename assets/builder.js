@@ -84,6 +84,39 @@ const LANGUAGES = [
   {code:"sw",label:"Kiswahili"},{code:"tl",label:"Filipino"},{code:"ur",label:"اردو"},
 ];
 
+// ── Reserved custom-URL slugs ───────────────────────────────────
+// A custom slug becomes domain.com/<slug> — these are blocked because they
+// either collide with a real page/route of the site (e.g. "dashboard" would
+// shadow dashboard/index.html instead of reaching the form), are sensitive
+// filenames/paths that should never be guessable as a form link (".env",
+// "admin"), or are names commonly reserved for future site pages (faq,
+// contact, pricing, etc.) that would be confusing or risky to hand out to
+// an individual form owner.
+const RESERVED_SLUGS = [
+  // Real top-level pages/files & folders in this project
+  "index", "form", "builder", "storage", "dashboard", "404",
+  "assets", "supabase", "sitemap", "robots", "readme", "setup",
+  "setup_otp_email", "package", "package-lock", "jsconfig", "cname",
+  // Dashboard sub-pages
+  "profile", "subscription", "leaderboard",
+  // Sensitive / infrastructure-looking paths
+  "env", ".env", "admin", "administrator", "root", "api", "auth",
+  "login", "logout", "signin", "signup", "register", "account",
+  "settings", "config", "wp-admin", "wp-login", ".git", ".github",
+  ".well-known", "webhook", "webhooks", "static", "public", "cdn",
+  "cgi-bin", "server", "backend", "internal", "app",
+  // Common marketing / support pages that may be added later
+  "about", "faq", "faqs", "snk", "tos", "terms", "privacy", "policy",
+  "contact", "contact-us", "help", "support", "pricing", "plans",
+  "blog", "news", "careers", "press", "docs", "documentation",
+  "ref", "refer", "referral", "affiliate", "promo", "download",
+  "null", "undefined", "true", "false", "test", "example", "wateform",
+];
+
+function isReservedSlug(val) {
+  return RESERVED_SLUGS.includes(String(val || "").toLowerCase());
+}
+
 // ── Field tiers — field types that require a certain plan ──────
 // plus = requires Plus or higher; pro = requires Pro or higher
 const FIELD_TIERS = {
@@ -2928,6 +2961,16 @@ function renderSettingsPanel() {
     if (!val || val.length < 4) return; // let saveSetting() handle the error msg
     if (val === (formData?.slug || "")) return; // same as current, no need to check
 
+    // Reserved slug — block before even hitting the DB availability check
+    if (isReservedSlug(val)) {
+      if (hint) {
+        hint.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></svg> This URL is reserved and cannot be used.';
+        hint.style.color = "var(--red)";
+      }
+      document.getElementById("s-slug")?.classList.add("input-error");
+      return;
+    }
+
     // Show checking state
     if (hint) {
       hint.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="animation:spin 1s linear infinite;flex-shrink:0"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Checking availability…';
@@ -3157,6 +3200,15 @@ async function saveSetting() {
     }
     slugInput?.classList.add("input-error");
     newSlug = formData?.slug || null; // don't persist an invalid value
+  } else if (newSlug && isReservedSlug(newSlug)) {
+    // Block reserved words (real site routes like "dashboard", sensitive
+    // paths like ".env"/"admin", and names reserved for future pages).
+    if (slugHint) {
+      slugHint.textContent = "This URL is reserved and cannot be used.";
+      slugHint.style.color = "var(--red)";
+    }
+    slugInput?.classList.add("input-error");
+    newSlug = formData?.slug || null; // don't persist a reserved value
   } else {
     // Check if slug is taken by another form before saving
     if (newSlug !== settings.slug) {
